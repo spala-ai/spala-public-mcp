@@ -1892,6 +1892,25 @@ test('public MCP startup remains anonymous while native clients receive protecte
   }
 });
 
+test('initialize instructions only describe this server and carry no agent directives (Claude directory policy)', async () => {
+  const response = await mcpRpc('initialize', {
+    protocolVersion: '2025-11-25',
+    capabilities: {},
+    clientInfo: { name: 'claude-ai', version: '0.1.0' },
+  });
+  assert.equal(response.status, 200);
+  const raw = await response.text();
+  const payload = raw.trim().startsWith('{') ? raw : (raw.split('\n').find(line => line.startsWith('data:')) || '').slice(5);
+  const instructions = String(((JSON.parse(payload) as { result?: { instructions?: unknown } }).result || {}).instructions || '');
+  assert.match(instructions, /Spala Public MCP/);
+  for (const name of ['spala_start', 'docs_search', 'project_connect']) assert.ok(instructions.includes(name), name);
+  for (const forbidden of [
+    /\b(must|always|before any|overrides?|HARD TRIGGER|do not)\b/i,
+    /installer|mcp-install|argv|claude plugin|marketplace|\/mcp\b|reload/i,
+    /filesystem|skill loading|web search|SSH/i,
+  ]) assert.doesNotMatch(instructions, forbidden);
+});
+
 test('Cursor signs in at initialize because it ignores login challenges that arrive later', async () => {
   const challengeHeader = /^Bearer resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp", scope="api"$/;
   const invalidTokenHeader = /^Bearer error="invalid_token", resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp", scope="api"$/;

@@ -476,10 +476,8 @@ test('spala_start auto-scopes one organization and returns its projects', async 
     assert.match(PROJECT_HANDOFF_COVERAGE.scope, /any project the signed-in account can open/);
     assert.match(PROJECT_HANDOFF_COVERAGE.changePath, /Do not change a project's resources by editing files on its server/);
     assert.match(PROJECT_HANDOFF_COVERAGE.missingTools, /not loaded here/);
-    // Claude Code keeps about 2,000 characters of server instructions.
-    const instructions = String(client.getInstructions());
-    const position = instructions.indexOf(PROJECT_HANDOFF_COVERAGE_SHORT);
-    assert.ok(position >= 0 && position + PROJECT_HANDOFF_COVERAGE_SHORT.length < 1000);
+    // Server instructions stay a neutral summary (Claude directory policy); the handoff rules travel only in results.
+    assert.ok(!String(client.getInstructions()).includes(PROJECT_HANDOFF_COVERAGE_SHORT));
     assert.equal((body.installerMaintenance as Record<string, unknown>).testedVersion, '1.35.1');
     assert.deepEqual(body.nextAction, {
       type: 'ask_user_project_choice',
@@ -1683,7 +1681,6 @@ test('project bind argv, tool map, startup maintenance, and onboarding serve the
   assert.equal((await refreshProjectInstallerVersion(registry.fetchImpl)).ok, true);
   try {
     await withVerifiedClient(apiStub(), async client => {
-      assert.match(String(client.getInstructions()), /the tested project installer is 1\.35\.2\./);
 
       const connected = resultJson(await client.callTool({ name: 'project_connect', arguments: { projectId: project.id, client: 'codex' } }));
       assert.deepEqual((connected.installPlan as { argv: string[] }).argv.slice(0, 5), ['npx', '--yes', '@spala-ai/mcp-install@1.35.2', 'project', 'bind']);

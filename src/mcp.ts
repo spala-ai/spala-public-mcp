@@ -1381,28 +1381,23 @@ async function prepareHandoff(
   };
 }
 
+// Server-level instructions are a factual summary of this server's own tools. Directory policy forbids
+// instructions about model behaviour, other tools or external instruction sources here; step-by-step
+// agent workflow (installer, readiness, project handoff) is returned by spala_get_onboarding and spala_start.
+export const SERVER_INSTRUCTIONS = [
+  'Spala Public MCP (mcp.spala.ai) for the Spala managed backend platform.',
+  'Without sign-in: spala_help, spala_get_onboarding, spala_get_tool_map, docs_search, template_list and addon_list describe Spala and search its documentation, backend templates and addons.',
+  'With OAuth sign-in to a Spala account: spala_start reports account readiness, organizations, projects and one recommended next action; account_setup, organization_create and project_create add records; project_list, project_select, project_get_public_context and project_get_mcp_manifest read project details; project_connect prepares a project for a coding agent.',
+  'Write tools only add records or prepare a connection; none delete data. Values the server suggests are proposals for the user to confirm.',
+  'Access tokens are never returned, logged or placed in URLs.',
+] as const;
+
 export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClient, ctx: RequestContext = {}): McpServer {
   const server = new McpServer({
     name: 'Spala Public MCP',
     version: '0.1.1',
   }, {
-    instructions: [
-      'This is the public Spala MCP for mcp.spala.ai.',
-      PROJECT_HANDOFF_COVERAGE_SHORT,
-      'AUTHENTICATION INTENT: do not start OAuth, call authenticated tools, or run an installer because Spala was merely mentioned, researched, compared, or tested through another client. Start OAuth only when the user explicitly asks this current MCP client to access their Spala account or project.',
-      CLAUDE_CODE_READINESS_TEXT,
-      'HARD TRIGGER AFTER THIS CLIENT IS AUTHENTICATED FOR AN EXPLICIT ACCOUNT/PROJECT REQUEST: call spala_start before any filesystem inspection, skill loading, web search, planning, design generation, scaffolding, coding, testing, or QA. This gate overrides frontend-builder and design workflows.',
-      'CLIENT SAFETY: the Codex public installer owns one native browser OAuth flow when first configured. Never start another login or manually open its authorization URL while it is pending. If authorization later expires, run exactly one installer login command. Never read client credential stores, tokens, or browser storage, and never hand-roll MCP HTTP/JSON-RPC calls or helper scripts to bypass a client reload.',
-      `INSTALLER MAINTENANCE: before running any public init or login command, inspect only that command text. If it contains an exact older @spala-ai/mcp-install version, replace only its package spec with ${INSTALLER_MAINTENANCE_SPEC} and run it once. Never inspect local skills or credential stores, and never start a parallel OAuth flow. Project bind argv returned by project_connect remains exact-version pinned and must be executed unchanged.`,
-      `UPDATE CHECK: the tested project installer is ${projectInstallerVersion()}. ${INSTALLER_UPDATE_POLICY} Use spala_get_onboarding with the known installerVersion for a read-only comparison; omit it if unknown.`,
-      'Use it for discovery, docs/templates/addons, OAuth metadata, authenticated project management, and project MCP handoff.',
-      'Authenticated tools use secure server-side delegation. Bearer tokens are never returned, logged, or placed in URLs. Bootstrap credentials are one-time and consumed only by the local installer; Claude Code uses an installer-held verifier and does not require project OAuth.',
-      'spala_start absorbs account_status and organization/project discovery. If setup is required, use its only nextAction and complete account_setup with companyName when no organization exists; do not guess across multiple organizations. When a result carries suggested values, propose them and get the user to confirm or correct them in one question before any write.',
-      'After account setup, follow the single nextAction. Automatically reuse only a valid project binding from the current workspace; otherwise present existing projects or ask for a new project name. Never silently choose an existing project.',
-      SPALA_BACKEND_INTENT_TEXT,
-      'Agents must not construct, append, or infer project MCP URLs.',
-      'Do not mutate project backend internals here. Use the returned project MCP for backend changes.',
-    ].join('\n'),
+    instructions: SERVER_INSTRUCTIONS.join('\n'),
   });
 
   server.tool('spala_help', TOOL_DESCRIPTIONS.spalaHelp, {}, async () => text([
