@@ -44,7 +44,27 @@ type ToolResult = {
 export type RequestContext = {
   verifiedPrincipal?: SpalaPrincipal;
   oauthResource?: string;
+  /** 'connector' = Claude web/desktop via claude.ai: no coding-agent handoff, installer or project-server tools. */
+  surface?: 'full' | 'connector';
 };
+
+/** Tools that only make sense inside a coding agent (installer, workspace binding, project MCP handoff). */
+export const CODING_AGENT_ONLY_TOOLS = [
+  'spala_get_onboarding',
+  'spala_get_tool_map',
+  'project_connect',
+  'project_select',
+  'project_get_mcp_manifest',
+  'project_get_public_context',
+] as const;
+
+export const CONNECTOR_SERVER_INSTRUCTIONS = [
+  'Spala Public MCP (mcp.spala.ai) for the Spala managed backend platform.',
+  'Without sign-in: spala_help, docs_search, template_list and addon_list describe Spala and search its documentation, backend templates and addons.',
+  'With OAuth sign-in to a Spala account: spala_start reports account readiness, organizations and projects; account_status reads readiness; account_setup, organization_create and project_create add records; project_list lists projects.',
+  'Write tools only add records in the Spala account; none delete data. Values the server suggests are proposals for the user to confirm.',
+  'Access tokens are never returned, logged or placed in URLs.',
+] as const;
 
 export const SUPPORTED_INSTALL_CLIENTS = [
   'codex',
@@ -388,6 +408,11 @@ const BOOLEAN_OUTPUT = { type: 'boolean' } as const;
 const OBJECT_OUTPUT = { type: 'object', additionalProperties: true } as const;
 const ARRAY_OUTPUT = { type: 'array', items: OBJECT_OUTPUT } as const;
 
+export const CONNECTOR_INSTALLER_MAINTENANCE = {
+  applicable: false,
+  reason: 'This connector does not prepare coding-agent connections.',
+} as const;
+
 export function installerMaintenance() {
   return {
     updatePolicy: INSTALLER_UPDATE_POLICY,
@@ -517,7 +542,7 @@ const TOOL_OUTPUT_SCHEMAS: Record<string, unknown> = {
     ['organization', 'projects'],
   ),
   project_create: outputObject(
-    'New Spala project and provisioning guidance for project MCP handoff.',
+    'New Spala project and its provisioning status.',
     {
       organization: OBJECT_OUTPUT,
       project: OBJECT_OUTPUT,
@@ -608,7 +633,7 @@ const TOOL_DESCRIPTIONS = {
     'Reports missing account fields, automatically scopes a sole organization, and returns all accessible choices when multiple organizations exist.',
   ].join(' '),
   spalaHelp: [
-    'Returns a human-readable overview of Spala, canonical start URLs, and the boundary between public discovery and project-scoped backend MCPs.',
+    'Returns a human-readable overview of Spala with its documentation and dashboard links.',
     'Invoke for product, setup, or integration orientation. This read-only tool requires no authentication and does not access or modify project data.',
   ].join(' '),
   onboarding: [
@@ -621,7 +646,7 @@ const TOOL_DESCRIPTIONS = {
   ].join(' '),
   docsSearch: [
     'Searches the public Spala agent-facing documentation index by query.',
-    'Invoke for setup, OAuth, installer, public-versus-project MCP, pricing, limits, security, templates, addons, native blocks, filters, Custom Code alternatives, or project handoff questions.',
+    'Covers setup, OAuth, pricing, limits, security, templates, addons, native blocks, filters and Custom Code alternatives.',
     'Returns ranked docs entries with URLs and summaries.',
   ].join(' '),
   templateList: [
@@ -631,7 +656,7 @@ const TOOL_DESCRIPTIONS = {
   ].join(' '),
   addonList: [
     'Lists public Spala addons and integrations matching an optional query.',
-    'Curated public subset; installed status is reported per project by the project MCP. Invoke for Telegram bots and CRM, webhooks, outbound HTTP API calls, transactional email, media uploads, and realtime messaging.',
+    'Curated public subset. Covers Telegram bots and CRM, webhooks, outbound HTTP API calls, transactional email, media uploads, and realtime messaging.',
     'Returns addon ids, names, descriptions, and tags.',
   ].join(' '),
   accountStatus: [
@@ -1397,10 +1422,21 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     name: 'Spala Public MCP',
     version: '0.1.1',
   }, {
-    instructions: SERVER_INSTRUCTIONS.join('\n'),
+    instructions: (ctx.surface === 'connector' ? CONNECTOR_SERVER_INSTRUCTIONS : SERVER_INSTRUCTIONS).join('\n'),
   });
+  const connectorSurface = ctx.surface === 'connector';
 
-  server.tool('spala_help', TOOL_DESCRIPTIONS.spalaHelp, {}, async () => text([
+  server.tool('spala_help', TOOL_DESCRIPTIONS.spalaHelp, {}, async () => text(connectorSurface ? [
+    '# Spala Public MCP',
+    '',
+    'Spala is a managed backend platform for applications built with AI coding agents: Postgres database, REST API endpoints, authentication and ownership rules, file storage, scheduled jobs and addons.',
+    '',
+    'Here you can search the Spala documentation, templates and addons without signing in. After OAuth sign-in you can check account readiness, list organizations and projects, and create an organization or a project.',
+    'Building inside a project (models, endpoints, auth rules, tests, publishing) is done separately in a coding agent.',
+    '',
+    `Dashboard: ${config.dashboardUrl}`,
+    `Docs: ${config.docsUrl}`,
+  ].join('\n') : [
     '# Spala Public MCP',
     '',
     'Spala is the backend control layer for AI-built apps.',
@@ -1607,7 +1643,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
         ...(hasSuggestions ? { suggestedDefaults } : {}),
         organizations: principal.organizations,
         projects: [],
-        installerMaintenance: installerMaintenance(),
+        installerMaintenance: connectorSurface ? CONNECTOR_INSTALLER_MAINTENANCE : installerMaintenance(),
         nextAction: {
           tool: 'account_setup',
           requiredFields: missingFields,
@@ -1636,8 +1672,12 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
             projectCount: projects.length,
             allowCreateProject: true,
             allowCreateOrganization: true,
-            afterSelectionTool: 'project_connect',
-            rule: 'Do not automatically choose an existing project unless a valid local .spala/project.json binding identifies it.',
+            ...(connectorSurface
+              ? {}
+              : {
+                  afterSelectionTool: 'project_connect',
+                  rule: 'Do not automatically choose an existing project unless a valid local .spala/project.json binding identifies it.',
+                }),
           }
         : oneOrganization
           ? {
@@ -1670,8 +1710,8 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
           projectCount: entry.projects.length,
         })),
         projects,
-        ...(hasProjects ? { projectHandoff: PROJECT_HANDOFF_COVERAGE } : {}),
-        installerMaintenance: installerMaintenance(),
+        ...(hasProjects && !connectorSurface ? { projectHandoff: PROJECT_HANDOFF_COVERAGE } : {}),
+        installerMaintenance: connectorSurface ? CONNECTOR_INSTALLER_MAINTENANCE : installerMaintenance(),
         nextAction,
       });
     } catch (error) {
@@ -1824,7 +1864,14 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
           state: created.project.status,
           exactHandoffReady: false,
           message: 'Project creation completed, but an exact project MCP handoff is not ready yet.',
-          retry: {
+          retry: connectorSurface ? {
+            tool: 'project_list',
+            arguments: { organizationId: created.project.organizationId },
+            retryAfterSeconds: 15,
+            maxAttempts: 20,
+            maxElapsedSeconds: 300,
+            instruction: 'Provisioning finishes in the background; project_list shows the status.',
+          } : {
             tool: 'project_get_public_context',
             arguments: { projectId: created.project.id },
             retryAfterSeconds: 15,
@@ -1833,7 +1880,9 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
             instruction: 'Wait 15 seconds before retrying. Stop after 5 minutes and report the project ID. Once active, call project_connect; it enables MCP. Do not wait for a manifest or create another project.',
           },
         },
-        next: 'Call project_connect with the created project ID and one supported agentic workspace client (codex, roo, claude-code, or cursor). It will prepare MCP server-side when provisioning is ready.',
+        next: connectorSurface
+          ? 'The project is created in the Spala account. Building inside it is done separately in a coding agent.'
+          : 'Call project_connect with the created project ID and one supported agentic workspace client (codex, roo, claude-code, or cursor). It will prepare MCP server-side when provisioning is ready.',
       });
     } catch (error) {
       recordTelemetry('project_create', { ok: false, code: telemetryErrorCode(error) });
@@ -2048,6 +2097,10 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     }
   });
 
+  if (connectorSurface) {
+    const registered = (server as unknown as { _registeredTools?: Record<string, { remove(): void }> })._registeredTools || {};
+    for (const name of CODING_AGENT_ONLY_TOOLS) registered[name]?.remove();
+  }
   advertiseDirectoryQualityMetadata(server);
   return server;
 }

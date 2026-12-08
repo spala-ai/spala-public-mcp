@@ -1911,6 +1911,46 @@ test('initialize instructions only describe this server and carry no agent direc
   ]) assert.doesNotMatch(instructions, forbidden);
 });
 
+test('claude.ai (Claude-User) gets the connector surface without coding-agent handoff tools; other clients keep all tools', async () => {
+  const list = async (userAgent?: string) => {
+    const response = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        ...(userAgent ? { 'user-agent': userAgent } : {}),
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+    });
+    const raw = await response.text();
+    const payload = raw.trim().startsWith('{') ? raw : (raw.split('\n').find(line => line.startsWith('data:')) || '').slice(5);
+    return ((JSON.parse(payload) as { result: { tools: Array<{ name: string; description?: string }> } }).result.tools);
+  };
+  const full = await list('claude-code/2.1.0');
+  assert.equal(full.length, 16);
+  assert.ok(full.some(tool => tool.name === 'project_connect'));
+
+  const connector = await list('Claude-User (claude-code/2.1.0; +https://support.anthropic.com/)');
+  assert.deepEqual(connector.map(tool => tool.name).sort(), [
+    'account_setup', 'account_status', 'addon_list', 'docs_search', 'organization_create',
+    'project_create', 'project_list', 'spala_help', 'spala_start', 'template_list',
+  ]);
+  for (const tool of connector) {
+    assert.doesNotMatch(tool.description || '', /installer|workspace binding|project MCP|handoff|mcp-install|argv/i, tool.name);
+  }
+
+  const init = await fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json', 'user-agent': 'Claude-User' },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 'claude-ai', version: '0.1.0' } } }),
+  });
+  const raw = await init.text();
+  const payload = raw.trim().startsWith('{') ? raw : (raw.split('\n').find(line => line.startsWith('data:')) || '').slice(5);
+  const instructions = String((JSON.parse(payload) as { result: { instructions?: string } }).result.instructions);
+  assert.ok(!instructions.includes('project_connect'));
+  assert.ok(instructions.includes('project_create'));
+});
+
 test('Cursor signs in at initialize because it ignores login challenges that arrive later', async () => {
   const challengeHeader = /^Bearer resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp", scope="api"$/;
   const invalidTokenHeader = /^Bearer error="invalid_token", resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp", scope="api"$/;

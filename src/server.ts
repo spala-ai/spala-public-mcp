@@ -1419,6 +1419,12 @@ app.get('/mcp', (req, res) => {
   });
 });
 
+// Claude web and desktop reach remote connectors through claude.ai, which identifies itself as Claude-User.
+// Those apps cannot run a local installer, so they get the connector surface without coding-agent handoff tools.
+export function mcpSurface(req: express.Request): 'full' | 'connector' {
+  return /\bClaude-User\b/i.test(String(req.headers['user-agent'] || '')) ? 'connector' : 'full';
+}
+
 app.post('/mcp', async (req, res) => {
   if (!isValidJsonRpcRequest(req.body)) {
     invalidRequestResponse(res, jsonRpcId(req.body));
@@ -1469,6 +1475,7 @@ app.post('/mcp', async (req, res) => {
       const server = createSpalaPublicMcpServer(config, requestApi, {
         verifiedPrincipal,
         oauthResource: delegatedAccess.resource,
+        surface: mcpSurface(req),
       });
       let transport: StreamableHTTPServerTransport | null = null;
       try {
@@ -1492,7 +1499,7 @@ app.post('/mcp', async (req, res) => {
     return;
   }
 
-  const server = createSpalaPublicMcpServer(config);
+  const server = createSpalaPublicMcpServer(config, undefined, { surface: mcpSurface(req) });
   let transport: StreamableHTTPServerTransport | null = null;
   try {
     transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
