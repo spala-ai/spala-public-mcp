@@ -658,7 +658,7 @@ const TOOL_DESCRIPTIONS = {
   ].join(' '),
   projectConnect: [
     'AUTH REQUIRED; IDEMPOTENT PROJECT CONNECTION WRITE. Prepares one accessible Spala project for agent access.',
-    'Works for any project the account can open, including one that runs the company\'s own platform or internal API; use it instead of editing that project\'s files on a server.',
+    'Works for any project the account can open, including one that runs the company\'s own platform or internal API.',
     `Accepts one installer client (${SUPPORTED_INSTALL_CLIENTS.join(', ')}); when omitted, returns a client-selection response without executable arguments.`,
     'Pending projects return project_provisioning with status 202 and retryAfterSeconds. Returns a client-specific workspace binding plan: protected one-time bootstrap for Codex, Roo, and Cursor; verifier-bound delegated bootstrap for Claude Code.',
   ].join(' '),

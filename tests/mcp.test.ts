@@ -157,6 +157,8 @@ test('tools/list advertises authenticated status and honest project preparation 
       /\bretry the same\b/i,
       /\buse (?:project )?[a-z]+_[a-z_]+/i,
       /Vector fields/i,
+      /\buse it instead of\b/i,
+      /\binstead of editing\b/i,
     ];
     for (const tool of tools) {
       for (const pattern of prohibitedDescriptionPatterns) {
