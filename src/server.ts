@@ -125,7 +125,10 @@ const AUTHENTICATED_TOOLS = [
   'project_get_mcp_manifest',
   'project_get_public_context',
 ] as const;
-const AUTHENTICATED_TOOL_NAMES = new Set<string>(AUTHENTICATED_TOOLS);
+// Tools that exist only on the claude.ai connector surface. They need the same bearer check at the HTTP layer:
+// without it the call is served by the anonymous server and the tool reports a sign-in error to a signed-in user.
+const CONNECTOR_AUTHENTICATED_TOOLS = ['project_tools', 'project_read', 'project_call'] as const;
+const AUTHENTICATED_TOOL_NAMES = new Set<string>([...AUTHENTICATED_TOOLS, ...CONNECTOR_AUTHENTICATED_TOOLS]);
 const MCP_SCOPES = [PUBLIC_MCP_SCOPE];
 const ACCEPTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18'] as const;
 const AGENT_START_URL = 'https://spala.ai/agents.md';

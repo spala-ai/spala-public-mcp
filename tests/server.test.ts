@@ -1951,6 +1951,32 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
   assert.ok(instructions.includes('project_create'));
 });
 
+test('connector project tools are bearer-gated at the HTTP layer and run signed in for claude.ai', async () => {
+  const call = (name: string, authorization?: string) => fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json, text/event-stream',
+      'content-type': 'application/json',
+      'user-agent': 'Claude-User',
+      ...(authorization ? { authorization } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { projectId: 'project-1', tool: 'project_get_state', arguments: {} } } }),
+  });
+  for (const name of ['project_tools', 'project_read', 'project_call']) {
+    const anonymous = await call(name);
+    assert.equal(anonymous.status, 401, `${name} without bearer`);
+    assert.match(anonymous.headers.get('www-authenticate') || '', /^Bearer /);
+  }
+
+  const authorization = await authorize('dashboard-valid');
+  const token = await responseJson(await redeem(authorization.clientId, authorization.code, authorization.verifier));
+  for (const name of ['project_tools', 'project_read', 'project_call']) {
+    const signedIn = await call(name, `Bearer ${token.access_token as string}`);
+    assert.equal(signedIn.status, 200, `${name} with bearer`);
+    assert.notEqual((await toolBody(signedIn)).error, 'authentication_required', name);
+  }
+});
+
 test('Cursor signs in at initialize because it ignores login challenges that arrive later', async () => {
   const challengeHeader = /^Bearer resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp", scope="api"$/;
   const invalidTokenHeader = /^Bearer error="invalid_token", resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp", scope="api"$/;
