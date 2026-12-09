@@ -299,6 +299,29 @@ test('spala_start gates zero-org accounts to account_setup and requires companyN
   }, incomplete);
 });
 
+test('spala_start still lists existing projects while a profile field is missing', async () => {
+  const missingLastName: SpalaPrincipal = {
+    subject: 'name-user',
+    user: { id: 'name-user', email: 'pb@example.test', firstName: 'Pavel Example' },
+    organizations: [{ id: 'org-1', name: 'Example Corp' }],
+  };
+  await withVerifiedClient(apiStub(), async client => {
+    const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
+    assert.equal(body.phase, 'account_setup_required');
+    assert.deepEqual((body.accountSetup as Record<string, unknown>).missingFields, ['lastName']);
+    assert.deepEqual(body.projects, [{ id: 'project-1', name: 'Project One', status: 'ready', organizationId: 'org-1' }]);
+    assert.equal(body.projectsUnavailable, undefined);
+  }, missingLastName);
+
+  const failingList = apiStub({ async listProjects() { throw new Error('upstream refused'); } });
+  await withVerifiedClient(failingList, async client => {
+    const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
+    assert.equal(body.phase, 'account_setup_required');
+    assert.equal(body.projects, undefined, 'an unknown list must not be reported as empty');
+    assert.match(String(body.projectsUnavailable), /do not tell the user they have no projects/i);
+  }, missingLastName);
+});
+
 function startupPrincipal(user: Partial<SpalaPrincipal['user']>, organizations: SpalaPrincipal['organizations'] = []): SpalaPrincipal {
   return { subject: 'derive-user', user: { id: 'derive-user', ...user }, organizations };
 }

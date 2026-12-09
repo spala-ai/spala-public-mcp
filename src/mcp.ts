@@ -1633,6 +1633,18 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
         : undefined;
       const suggestedDefaults = { ...suggestedArguments, ...(suggestedProjectName ? { projectName: suggestedProjectName } : {}) };
       const hasSuggestions = Object.keys(suggestedDefaults).length > 0;
+      // An incomplete profile does not mean the account has no projects: an empty list here reads as "none yet".
+      // Discover read-only when organizations exist; if that fails, say the list is unknown instead of empty.
+      let projectsKnown = principal.organizations.length === 0;
+      let projects: StartupProjectChoice[] = [];
+      if (!projectsKnown) {
+        try {
+          projects = startupProjectChoices(await discoverStartupProjects(api!, principal));
+          projectsKnown = true;
+        } catch {
+          projectsKnown = false;
+        }
+      }
       return json({
         schemaVersion: PUBLIC_MCP_STARTUP_VERSION,
         phase: 'account_setup_required',
@@ -1642,7 +1654,9 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
         accountSetup: { state: 'required', missingFields },
         ...(hasSuggestions ? { suggestedDefaults } : {}),
         organizations: principal.organizations,
-        projects: [],
+        ...(projectsKnown
+          ? { projects }
+          : { projectsUnavailable: 'Projects could not be listed until account setup is complete. Do not tell the user they have no projects; call project_list after account_setup.' }),
         installerMaintenance: connectorSurface ? CONNECTOR_INSTALLER_MAINTENANCE : installerMaintenance(),
         nextAction: {
           tool: 'account_setup',
