@@ -1,7 +1,8 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { createHash, randomBytes } from 'node:crypto';
-import type { SpalaApiClient } from './spalaApi.js';
+import { buildZip, readSiteFiles, SiteArchiveError, type SiteFile } from './siteArchive.js';
+import { isProjectProvisioning, isProjectProvisioningFailed, type SpalaApiClient } from './spalaApi.js';
 
 /**
  * Server-side project MCP handover for clients that cannot run the local installer (claude.ai).
@@ -136,6 +137,10 @@ export type ProjectGatewayOptions = {
   idleMs?: number;
   maxSessions?: number;
   now?: () => number;
+  /** How long opening a project waits for a freshly created project to finish setting up. */
+  provisioningWaitMs?: number;
+  provisioningPollMs?: number;
+  sleep?: (ms: number) => Promise<void>;
 };
 
 export class ProjectGateway {
@@ -148,6 +153,9 @@ export class ProjectGateway {
   private readonly idleMs: number;
   private readonly maxSessions: number;
   private readonly now: () => number;
+  private readonly provisioningWaitMs: number;
+  private readonly provisioningPollMs: number;
+  private readonly sleep: (ms: number) => Promise<void>;
 
   constructor(options: ProjectGatewayOptions = {}) {
     this.connector = options.connector || sdkProjectConnector;
@@ -156,6 +164,9 @@ export class ProjectGateway {
     this.idleMs = options.idleMs ?? 15 * 60 * 1000;
     this.maxSessions = options.maxSessions ?? 500;
     this.now = options.now || Date.now;
+    this.provisioningWaitMs = options.provisioningWaitMs ?? 40_000;
+    this.provisioningPollMs = options.provisioningPollMs ?? 4_000;
+    this.sleep = options.sleep || (ms => new Promise(resolve => setTimeout(resolve, ms)));
   }
 
   private key(userId: string, projectId: string): string {
@@ -187,13 +198,27 @@ export class ProjectGateway {
     const verifier = randomBytes(32).toString('base64url');
     const challenge = createHash('sha256').update(verifier).digest('base64url');
     const stale = this.staleTokenIds.get(key);
-    const prepared = await api.prepareProjectMcp(
+    const prepare = () => api.prepareProjectMcp(
       projectId,
       'gateway',
       { requestId: randomBytes(16).toString('base64url'), challenge },
       'full',
       stale ? { revokeTokenIds: [stale] } : {},
     );
+    let prepared = await prepare();
+    // A project that was just created is set up in the background. Wait for it here, so the caller
+    // does not have to guess that "not ready" is different from "switched off".
+    const deadline = this.now() + this.provisioningWaitMs;
+    while (isProjectProvisioning(prepared.status) && this.now() < deadline) {
+      await this.sleep(this.provisioningPollMs);
+      prepared = await prepare();
+    }
+    if (isProjectProvisioning(prepared.status)) {
+      throw new ProjectGatewayError('project_not_ready', 'This project is still being set up, which is normal right after it is created. Nothing needs to be switched on. Wait about 30 seconds and make the same call again; do not ask the user to change settings.');
+    }
+    if (isProjectProvisioningFailed(prepared.status)) {
+      throw new ProjectGatewayError('project_setup_failed', 'Spala could not finish setting up this project. Create a new project, or ask the user to contact Spala support about this one.');
+    }
     if (!prepared.mcpEnabled) {
       throw new ProjectGatewayError('project_mcp_disabled', 'MCP is turned off for this project. Turn it on in the project settings (Settings > Security), then try again.');
     }
@@ -250,6 +275,9 @@ export class ProjectGateway {
     args: Record<string, unknown>,
     mode: 'read' | 'write',
   ): Promise<ProjectToolResult> {
+    if (/^frontend_(upload_start|upload_zip|validate_upload|preview_upload|activate_upload)$/.test(name)) {
+      throw new ProjectGatewayError('use_site_publish', 'To put a page live, run project_call with tool site_publish and arguments.files = [{ path, content }]. It uploads, checks and activates the site in one step.');
+    }
     if (isGatewayBlockedTool(name)) {
       throw new ProjectGatewayError('project_tool_not_available', `${name} is not available through this connector. Deleting resources and writing records directly are done in the Spala dashboard or a coding agent.`);
     }
@@ -257,7 +285,7 @@ export class ProjectGateway {
       if (!session.tools) session.tools = (await session.connection.listTools()).filter(tool => !isGatewayBlockedTool(tool.name));
       const tool = session.tools.find(candidate => candidate.name === name);
       if (!tool) {
-        throw new ProjectGatewayError('project_tool_not_found', `This project has no tool named ${name}. Call project_tools to see the available tools.`);
+        throw new ProjectGatewayError('project_tool_not_found', `This project has no tool named ${name}. Call project_read with only the projectId to see the available tools.`);
       }
       if (mode === 'read' && !isReadOnlyProjectTool(tool)) {
         throw new ProjectGatewayError('project_tool_not_read_only', `${name} can change the project. Use project_call for it.`);
@@ -270,10 +298,55 @@ export class ProjectGateway {
     });
   }
 
+  /**
+   * Puts a static site live under the project URL. The files arrive as text (or base64) because a chat
+   * client has no file system; the archive is built here and handed to the project's own upload and
+   * activation tools, which validate it before anything is served.
+   */
+  async publishSite(api: SpalaApiClient, userId: string, projectId: string, files: SiteFile[]): Promise<{ url: string | null; files: string[]; warnings: unknown[] }> {
+    let entries: Array<{ path: string; data: Buffer }>;
+    try {
+      entries = readSiteFiles(files);
+    } catch (error) {
+      if (error instanceof SiteArchiveError) throw new ProjectGatewayError('site_files_invalid', error.message);
+      throw error;
+    }
+    const zip = buildZip(entries);
+    return await this.withSession(api, userId, projectId, async session => {
+      const uploaded = projectToolData(await session.connection.callTool('frontend_upload_zip', {
+        fileBase64: zip.toString('base64'),
+        fileSizeBytes: zip.length,
+        sha256: createHash('sha256').update(zip).digest('hex'),
+        filename: 'site.zip',
+      }), 'The site was not accepted');
+      const uploadId = typeof uploaded.uploadId === 'string' ? uploaded.uploadId : '';
+      if (!uploadId) throw new ProjectGatewayError('site_publish_failed', 'The site was not accepted: the project returned no upload to activate.');
+      const activated = projectToolData(await session.connection.callTool('frontend_activate_upload', { uploadId }), 'The site was uploaded but could not be made live');
+      const status = (activated.status && typeof activated.status === 'object' ? activated.status : {}) as Record<string, unknown>;
+      return {
+        url: typeof status.hostedUrl === 'string' ? status.hostedUrl : null,
+        files: entries.map(entry => entry.path),
+        warnings: Array.isArray(uploaded.warnings) ? uploaded.warnings.slice(0, 20) : [],
+      };
+    });
+  }
+
   /** Test helper: number of cached sessions. */
   get size(): number {
     return this.sessions.size;
   }
+}
+
+/** Reads the `data` object of a frontend hosting tool result; a failed call becomes a gateway error with the project's reason. */
+function projectToolData(result: ProjectToolResult, failure: string): Record<string, unknown> {
+  const textPart = (Array.isArray(result.content) ? result.content : []).find(part => (part as { type?: unknown }).type === 'text') as { text?: unknown } | undefined;
+  const raw = typeof textPart?.text === 'string' ? textPart.text : '';
+  if (result.isError) throw new ProjectGatewayError('site_publish_failed', `${failure}: ${raw.slice(0, 600) || 'no reason given'}`);
+  try {
+    const parsed = JSON.parse(raw) as { data?: unknown };
+    if (parsed && typeof parsed.data === 'object' && parsed.data) return parsed.data as Record<string, unknown>;
+  } catch { /* handled below */ }
+  throw new ProjectGatewayError('site_publish_failed', `${failure}: the project returned an unexpected answer.`);
 }
 
 export class ProjectGatewayError extends Error {

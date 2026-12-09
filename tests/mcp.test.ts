@@ -1786,6 +1786,8 @@ function gatewayHarness(options: { failFirstCallWith401?: boolean } = {}) {
         async callTool(name, args) {
           calls.push({ kind: 'call', detail: { name, args, token } });
           if (failNext) { failNext = false; throw Object.assign(new Error('HTTP 401 Unauthorized'), { code: 401 }); }
+          if (name === 'frontend_upload_zip') return { content: [{ type: 'text', text: JSON.stringify({ data: { uploadId: 'up-1', manifest: {}, warnings: [], previewUrl: 'https://project-one.example/preview/_cap/secretcap/' } }) }] };
+          if (name === 'frontend_activate_upload') return { content: [{ type: 'text', text: JSON.stringify({ data: { manifest: {}, status: { enabled: true, hostedUrl: 'https://project-one.example/' } } }) }] };
           if ((args as Record<string, unknown>).huge) return { content: [{ type: 'text', text: 'x'.repeat(600 * 1024) }] };
           return { content: [{ type: 'text', text: `ran ${name}` }] };
         },
@@ -1813,7 +1815,7 @@ async function withConnectorClient<T>(api: SpalaApiClient, gateway: ProjectGatew
 test('project gateway hands over a project server-side with a PKCE bootstrap only it can redeem', async () => {
   const { api, gateway, calls } = gatewayHarness();
   await withConnectorClient(api, gateway, async client => {
-    const listed = await client.callTool({ name: 'project_tools', arguments: { projectId: 'project-1' } });
+    const listed = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
     const body = resultJson(listed);
     const names = (body.tools as Array<{ name: string; readOnly: boolean }>).map(tool => `${tool.name}:${tool.readOnly}`);
     assert.deepEqual(names, ['project_get_state:true', 'builder_apply_step_script:false', 'data_list:true']);
@@ -1840,11 +1842,15 @@ test('project_read only runs read-only project tools; project_call runs changes;
     const change = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: { script: 'x' } } });
     assert.equal(resultText(change), 'ran builder_apply_step_script');
 
-    for (const blocked of ['builder_delete_model', 'data_create', 'brand_new_tool', 'project_prepare_runtime_export', 'project_connections_configure', 'mcp_get_onboarding', 'frontend_upload_zip']) {
+    for (const blocked of ['builder_delete_model', 'data_create', 'brand_new_tool', 'project_prepare_runtime_export', 'project_connections_configure', 'mcp_get_onboarding', 'frontend_rollback_version']) {
       const refused = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: blocked } });
       assert.equal(refused.isError, true);
       assert.equal(resultJson(refused).error, 'project_tool_not_available');
     }
+    // The raw upload tools stay closed; the caller is pointed to the one-step site_publish action instead.
+    const rawUpload = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'frontend_upload_zip' } });
+    assert.equal(rawUpload.isError, true);
+    assert.equal(resultJson(rawUpload).error, 'use_site_publish');
     const missing = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'project_publish' } });
     assert.equal(resultJson(missing).error, 'project_tool_not_found');
     const huge = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list', arguments: { huge: true } } });
@@ -1880,14 +1886,14 @@ test('project gateway tools need sign-in and are not offered to coding agents', 
   const client = new Client({ name: 'anon', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(b); await client.connect(a);
-  const anonymous = await client.callTool({ name: 'project_tools', arguments: { projectId: 'project-1' } });
+  const anonymous = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
   assert.equal(anonymous.isError, true);
   assert.equal(resultJson(anonymous).error, 'authentication_required');
   await client.close(); await server.close();
 
   await withVerifiedClient(apiStub(), async full => {
     const names = (await full.listTools()).tools.map(tool => tool.name);
-    for (const name of ['project_tools', 'project_read', 'project_call']) assert.ok(!names.includes(name), name);
+    for (const name of ['project_read', 'project_call']) assert.ok(!names.includes(name), name);
   });
 });
 
@@ -1911,4 +1917,108 @@ test('a failed project tool is never re-run because of its error text; only a tr
     assert.ok(!JSON.stringify(resultJson(failed)).includes('401'), 'raw project errors are not passed on');
   });
   assert.equal(attempts, 1);
+});
+
+
+test('the connector offers three tools; account actions run through project_read and project_call', async () => {
+  const { api, gateway } = gatewayHarness();
+  await withConnectorClient(api, gateway, async client => {
+    const names = (await client.listTools()).tools.map(tool => tool.name).sort();
+    assert.deepEqual(names, ['project_call', 'project_read', 'spala_start']);
+
+    const catalog = resultJson(await client.callTool({ name: 'project_read', arguments: {} }));
+    assert.deepEqual((catalog.actions as Array<{ name: string }>).map(action => action.name), ['spala_help', 'docs_search', 'template_list', 'addon_list', 'account_status', 'project_list']);
+    assert.deepEqual((catalog.changeActions as Array<{ name: string }>).map(action => action.name), ['account_setup', 'organization_create', 'project_create']);
+
+    const addons = await client.callTool({ name: 'project_read', arguments: { tool: 'addon_list', arguments: { query: 'Telegram CRM', limit: 5 } } });
+    assert.notEqual(addons.isError, true);
+    assert.equal(resultJson(addons).addons[0].id, 'telegram');
+
+    const badArguments = await client.callTool({ name: 'project_read', arguments: { tool: 'addon_list', arguments: { limit: 'many' } } });
+    assert.equal(resultJson(badArguments).error, 'invalid_arguments');
+
+    const changeThroughRead = await client.callTool({ name: 'project_read', arguments: { tool: 'project_create', arguments: { name: 'X' } } });
+    assert.equal(resultJson(changeThroughRead).error, 'wrong_tool');
+    const readThroughChange = await client.callTool({ name: 'project_call', arguments: { tool: 'project_list' } });
+    assert.equal(resultJson(readThroughChange).error, 'wrong_tool');
+
+    const noProject = await client.callTool({ name: 'project_call', arguments: { tool: 'builder_apply_step_script' } });
+    assert.equal(resultJson(noProject).error, 'project_id_required');
+  });
+});
+
+test('site_publish builds the archive server-side, activates it and returns only the live link', async () => {
+  const { api, gateway, calls } = gatewayHarness();
+  await withConnectorClient(api, gateway, async client => {
+    const published = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [
+      { path: 'index.html', content: '<!doctype html><title>Feedback</title><script src="assets/app.js"></script>' },
+      { path: 'assets/app.js', content: 'fetch("api/feedback")' },
+    ] } } });
+    assert.notEqual(published.isError, true);
+    const body = resultJson(published);
+    assert.equal(body.url, 'https://project-one.example/');
+    assert.deepEqual(body.files, ['index.html', 'assets/app.js']);
+    assert.ok(!JSON.stringify(body).includes('secretcap'), 'the signed preview link is not passed on');
+
+    const viaRead = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [{ path: 'index.html', content: 'x' }] } } });
+    assert.equal(resultJson(viaRead).error, 'wrong_tool');
+    for (const files of [
+      [{ path: 'about.html', content: 'x' }],
+      [{ path: 'index.html', content: 'x' }, { path: '../escape.html', content: 'x' }],
+      [{ path: 'index.html', content: 'x' }, { path: '/etc/passwd', content: 'x' }],
+      [{ path: 'index.html', content: 'x' }, { path: 'INDEX.html', content: 'y' }],
+    ]) {
+      const refused = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files } } });
+      assert.equal(resultJson(refused).error, 'site_files_invalid', JSON.stringify(files.map(file => file.path)));
+    }
+  });
+  const uploads = calls.filter(call => call.kind === 'call' && call.detail.name === 'frontend_upload_zip');
+  assert.equal(uploads.length, 1, 'invalid file sets never reach the project');
+  const upload = uploads[0]!.detail.args as { fileBase64: string; fileSizeBytes: number; sha256: string };
+  const zip = Buffer.from(upload.fileBase64, 'base64');
+  assert.equal(zip.length, upload.fileSizeBytes);
+  assert.equal(createHash('sha256').update(zip).digest('hex'), upload.sha256);
+  assert.equal(zip.readUInt32LE(0), 0x04034b50);
+  assert.equal(zip.readUInt16LE(zip.length - 22 + 10), 2, 'two entries in the archive');
+  assert.deepEqual(calls.filter(call => call.kind === 'call').map(call => call.detail.name), ['frontend_upload_zip', 'frontend_activate_upload']);
+});
+
+test('opening a project that is still being set up waits, then says "not ready" instead of "MCP is off"', async () => {
+  const build = (pendingAnswers: number) => {
+    let asked = 0;
+    let clock = 0;
+    const api = apiStub({
+      async prepareProjectMcp(projectId) {
+        asked += 1;
+        if (asked <= pendingAnswers) return { ...handoff, projectId, status: 'pending', mcpEnabled: false, mcpUrl: undefined, manifestUrl: undefined };
+        return { ...handoff, projectId, bootstrapConsumeUrl: 'https://project-one.example/mcp/agent-instructions/s/consume', tokenId: 't' };
+      },
+      async consumeProjectMcpBootstrap() { return { accessToken: 'mcp_x', mcpUrl: 'https://project-one.example/mcp' }; },
+    });
+    const gateway = new ProjectGateway({
+      now: () => clock,
+      sleep: async ms => { clock += ms; },
+      provisioningWaitMs: 12_000,
+      provisioningPollMs: 4_000,
+      connector: async () => ({ async listTools() { return gatewayProjectTools; }, async callTool(name) { return { content: [{ type: 'text', text: `ran ${name}` }] }; }, async close() {} }),
+    });
+    return { api, gateway, asked: () => asked };
+  };
+
+  const ready = build(2);
+  await withConnectorClient(ready.api, ready.gateway, async client => {
+    const listed = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
+    assert.notEqual(listed.isError, true);
+    assert.ok(Array.isArray(resultJson(listed).tools));
+  });
+  assert.equal(ready.asked(), 3);
+
+  const slow = build(99);
+  await withConnectorClient(slow.api, slow.gateway, async client => {
+    const listed = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
+    const body = resultJson(listed);
+    assert.equal(body.error, 'project_not_ready');
+    assert.doesNotMatch(String(body.message), /turned off|Settings >/);
+  });
+  assert.equal(slow.asked(), 4);
 });
