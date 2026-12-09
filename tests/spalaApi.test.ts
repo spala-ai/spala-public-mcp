@@ -2090,3 +2090,60 @@ test('upstream machine error codes win over prose and never end in separator pun
     });
   }
 });
+
+test('gateway preparation binds the claim to a server verifier, revokes the previous gateway token and consumes on the project origin only', async () => {
+  const projectUrl = 'https://project.example';
+  const builderToken = 'builder-project-token';
+  const challenge = 'g'.repeat(43);
+  const verifier = 'v'.repeat(43);
+  let instructionBody: Record<string, unknown> | undefined;
+  const revoked: Array<{ path: string; authorization: string | null }> = [];
+  let consumeBody: unknown;
+  const api = createSpalaApiClient(config, 'opaque-public-mcp-access', fetchStub((url, init) => {
+    if (url.pathname.endsWith('/mcp-handoff')) return jsonResponse(projectMcpHandoff(projectUrl));
+    if (url.pathname.endsWith('/access-url')) return jsonResponse(projectAccessUrl(projectUrl, 'temporary-project-token'));
+    if (url.origin === projectUrl && url.pathname === '/api/__internal/builder-auth/external') return jsonResponse({ token: builderToken });
+    if (url.origin === projectUrl && url.pathname === '/api/__internal/project/config') return jsonResponse({ success: true });
+    if (url.origin === projectUrl && url.pathname === '/mcp/agent-instructions') {
+      instructionBody = JSON.parse(String(init.body || '{}')) as Record<string, unknown>;
+      return jsonResponse({
+        consumeUrl: `${projectUrl}/mcp/agent-instructions/mcp_agent_gw/consume`,
+        tokenId: 'tok_new',
+        scopes: ['builder', 'project', 'data'],
+        deliveryMode: 'one-time-pkce',
+      }, 201);
+    }
+    if (url.origin === projectUrl && init.method === 'DELETE' && url.pathname.startsWith('/mcp/auth/tokens/')) {
+      revoked.push({ path: url.pathname, authorization: new Headers(init.headers).get('authorization') });
+      return jsonResponse({ ok: true });
+    }
+    if (url.origin === projectUrl && url.pathname === '/mcp/agent-instructions/mcp_agent_gw/consume') {
+      consumeBody = JSON.parse(String(init.body || '{}'));
+      assert.equal(new Headers(init.headers).get('authorization'), null);
+      return jsonResponse({ access_token: 'mcp_project_token', expires_at: '2027-03-01T00:00:00Z', scopes: ['builder'], mcp_url: `${projectUrl}/mcp?scope=builder,project,data` });
+    }
+    return jsonResponse({ error: 'unexpected_request' }, 500);
+  }));
+
+  const prepared = await api.prepareProjectMcp('project-1', 'gateway', { requestId: `claim_${'r'.repeat(24)}`, challenge }, 'full', { revokeTokenIds: ['tok_old', 'bad id!'] });
+  assert.deepEqual(instructionBody, {
+    scope: 'builder,project,data',
+    clientName: 'Spala gateway agent',
+    deliveryMode: 'one-time-pkce',
+    profile: 'full',
+    codeChallenge: challenge,
+  });
+  assert.equal(prepared.tokenId, 'tok_new');
+  assert.deepEqual(revoked, [{ path: '/mcp/auth/tokens/tok_old', authorization: `Bearer ${builderToken}` }]);
+
+  const consumed = await api.consumeProjectMcpBootstrap(prepared, verifier);
+  assert.deepEqual(consumeBody, { codeVerifier: verifier });
+  assert.equal(consumed.accessToken, 'mcp_project_token');
+  assert.equal(new URL(consumed.mcpUrl).origin, projectUrl);
+
+  await assert.rejects(
+    api.consumeProjectMcpBootstrap({ ...prepared, bootstrapConsumeUrl: 'https://evil.example/mcp/agent-instructions/x/consume' }, verifier),
+    /untrusted authorization address/,
+  );
+  await assert.rejects(api.consumeProjectMcpBootstrap(prepared, 'short'), /could not be completed/);
+});

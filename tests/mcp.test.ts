@@ -17,6 +17,8 @@ import {
 } from '../src/installerContract.js';
 import { SpalaApiError, type SpalaApiClient, type SpalaPrincipal } from '../src/spalaApi.js';
 import { deriveStartupDefaults, FREE_MAIL_DOMAIN_LABELS } from '../src/startupDefaults.js';
+import { ProjectGateway } from '../src/projectGateway.js';
+import { createHash } from 'node:crypto';
 
 const config = loadConfig({
   PUBLIC_BASE_URL: 'https://mcp.spala.ai',
@@ -76,6 +78,7 @@ function apiStub(overrides: Partial<SpalaApiClient> = {}): SpalaApiClient {
     },
     async getProjectHandoff() { return handoff; },
     async prepareProjectMcp() { return handoff; },
+    async consumeProjectMcpBootstrap() { throw new Error('consume not stubbed'); },
     ...overrides,
   };
 }
@@ -1740,5 +1743,143 @@ test('public addon_list exposes Telegram CRM integration through MCP', async () 
     const result = resultJson(response);
     assert.equal(result.addons[0].id, 'telegram');
     assert.match(result.addons[0].description, /TELEGRAM_BOT_TOKEN/);
+  });
+});
+
+
+// ---- claude.ai project gateway: one connector hands over any project the user can open ----
+
+type GatewayCall = { kind: 'prepare' | 'consume' | 'connect' | 'list' | 'call'; detail: Record<string, unknown> };
+
+const gatewayProjectTools = [
+  { name: 'project_get_state', description: 'State', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+  { name: 'builder_apply_step_script', description: 'Apply', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false, destructiveHint: true } },
+  { name: 'builder_delete_model', description: 'Delete', inputSchema: { type: 'object' }, annotations: { destructiveHint: true } },
+  { name: 'data_create', description: 'Create record', inputSchema: { type: 'object' }, annotations: {} },
+  { name: 'data_list', description: 'List records', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+];
+
+function gatewayHarness(options: { failFirstCallWith401?: boolean } = {}) {
+  const calls: GatewayCall[] = [];
+  let minted = 0;
+  let failNext = options.failFirstCallWith401 === true;
+  const api = apiStub({
+    async prepareProjectMcp(projectId, client, proof, profile, prepareOptions) {
+      minted += 1;
+      calls.push({ kind: 'prepare', detail: { projectId, client, challenge: proof?.challenge, profile, revoke: prepareOptions?.revokeTokenIds || [] } });
+      return { ...handoff, projectId, bootstrapConsumeUrl: `https://project-one.example/mcp/agent-instructions/s${minted}/consume`, tokenId: `tok${minted}` };
+    },
+    async consumeProjectMcpBootstrap(prepared, verifier) {
+      calls.push({ kind: 'consume', detail: { url: prepared.bootstrapConsumeUrl, verifier } });
+      return { accessToken: `mcp_secret_${minted}`, mcpUrl: 'https://project-one.example/mcp?scope=builder,project,data' };
+    },
+  });
+  const gateway = new ProjectGateway({
+    connector: async (mcpUrl, token) => {
+      calls.push({ kind: 'connect', detail: { mcpUrl, token } });
+      return {
+        async listTools() { calls.push({ kind: 'list', detail: {} }); return gatewayProjectTools; },
+        async callTool(name, args) {
+          calls.push({ kind: 'call', detail: { name, args, token } });
+          if (failNext) { failNext = false; throw Object.assign(new Error('HTTP 401 Unauthorized'), { code: 401 }); }
+          return { content: [{ type: 'text', text: `ran ${name}` }] };
+        },
+        async close() {},
+      };
+    },
+  });
+  return { api, gateway, calls };
+}
+
+async function withConnectorClient<T>(api: SpalaApiClient, gateway: ProjectGateway, run: (client: Client) => Promise<T>, verifiedPrincipal: SpalaPrincipal = principal): Promise<T> {
+  const server = createSpalaPublicMcpServer(config, api, { verifiedPrincipal, surface: 'connector', projectGateway: gateway });
+  const client = new Client({ name: 'claude-ai', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    return await run(client);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+test('project gateway hands over a project server-side with a PKCE bootstrap only it can redeem', async () => {
+  const { api, gateway, calls } = gatewayHarness();
+  await withConnectorClient(api, gateway, async client => {
+    const listed = await client.callTool({ name: 'project_tools', arguments: { projectId: 'project-1' } });
+    const body = resultJson(listed);
+    const names = (body.tools as Array<{ name: string; readOnly: boolean }>).map(tool => `${tool.name}:${tool.readOnly}`);
+    assert.deepEqual(names, ['project_get_state:true', 'builder_apply_step_script:false', 'data_list:true']);
+    assert.ok(!JSON.stringify(body).includes('mcp_secret'), 'the project token never reaches the client');
+    assert.ok(!JSON.stringify(body).includes('project-one.example'), 'the project MCP address never reaches the client');
+  });
+  const prepare = calls.find(call => call.kind === 'prepare')!;
+  const consume = calls.find(call => call.kind === 'consume')!;
+  assert.equal(prepare.detail.client, 'gateway');
+  assert.match(String(prepare.detail.challenge), /^[A-Za-z0-9_-]{43}$/);
+  assert.equal(createHash('sha256').update(String(consume.detail.verifier)).digest('base64url'), prepare.detail.challenge);
+});
+
+test('project_read only runs read-only project tools; project_call runs changes; deletes and record writes are refused', async () => {
+  const { api, gateway, calls } = gatewayHarness();
+  await withConnectorClient(api, gateway, async client => {
+    const read = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'project_get_state' } });
+    assert.equal(resultText(read), 'ran project_get_state');
+
+    const readWrite = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: {} } });
+    assert.equal(readWrite.isError, true);
+    assert.equal(resultJson(readWrite).error, 'project_tool_not_read_only');
+
+    const change = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: { script: 'x' } } });
+    assert.equal(resultText(change), 'ran builder_apply_step_script');
+
+    for (const blocked of ['builder_delete_model', 'data_create']) {
+      const refused = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: blocked } });
+      assert.equal(refused.isError, true);
+      assert.equal(resultJson(refused).error, 'project_tool_not_available');
+    }
+    const missing = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'no_such_tool' } });
+    assert.equal(resultJson(missing).error, 'project_tool_not_found');
+  });
+  assert.deepEqual(calls.filter(call => call.kind === 'call').map(call => call.detail.name), ['project_get_state', 'builder_apply_step_script']);
+  assert.equal(calls.filter(call => call.kind === 'prepare').length, 1, 'one handover is reused for the same user and project');
+});
+
+test('project gateway sessions are per user and project, and a revoked token is re-minted once with the old one revoked', async () => {
+  const { api, gateway, calls } = gatewayHarness({ failFirstCallWith401: true });
+  const other: SpalaPrincipal = { ...principal, subject: 'user-2', user: { ...principal.user, id: 'user-2' } };
+  await withConnectorClient(api, gateway, async client => {
+    const first = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list' } });
+    assert.equal(resultText(first), 'ran data_list');
+  });
+  const prepares = calls.filter(call => call.kind === 'prepare');
+  assert.equal(prepares.length, 2, 'the 401 caused exactly one re-mint');
+  assert.deepEqual(prepares[1]!.detail.revoke, ['tok1'], 'the rejected token is revoked by the next handover');
+  const tokensUsed = calls.filter(call => call.kind === 'call').map(call => call.detail.token);
+  assert.deepEqual(tokensUsed, ['mcp_secret_1', 'mcp_secret_2']);
+
+  await withConnectorClient(api, gateway, async client => {
+    await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list' } });
+  }, other);
+  assert.equal(calls.filter(call => call.kind === 'prepare').length, 3, 'another user never reuses the first user\'s session');
+  assert.equal(gateway.size, 2);
+});
+
+test('project gateway tools need sign-in and are not offered to coding agents', async () => {
+  const { gateway } = gatewayHarness();
+  const server = createSpalaPublicMcpServer(config, undefined, { surface: 'connector', projectGateway: gateway });
+  const client = new Client({ name: 'anon', version: '1.0.0' });
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b); await client.connect(a);
+  const anonymous = await client.callTool({ name: 'project_tools', arguments: { projectId: 'project-1' } });
+  assert.equal(anonymous.isError, true);
+  assert.equal(resultJson(anonymous).error, 'authentication_required');
+  await client.close(); await server.close();
+
+  await withVerifiedClient(apiStub(), async full => {
+    const names = (await full.listTools()).tools.map(tool => tool.name);
+    for (const name of ['project_tools', 'project_read', 'project_call']) assert.ok(!names.includes(name), name);
   });
 });

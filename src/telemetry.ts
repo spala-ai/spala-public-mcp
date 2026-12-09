@@ -50,6 +50,9 @@ const AUTH_TOOL_NAMES = [
   'project_select',
   'project_get_mcp_manifest',
   'project_get_public_context',
+  'project_tools',
+  'project_read',
+  'project_call',
   'other',
 ] as const;
 
@@ -57,6 +60,7 @@ const EVENT_SCHEMAS: Record<string, Record<string, 'boolean' | readonly string[]
   manifest_fetch: {},
   mcp_auth_challenge: { invalidToken: 'boolean', source: ['http', 'connect', 'tool', 'other'], tool: AUTH_TOOL_NAMES },
   rate_limited: { surface: ['mcp', 'oauth', 'other'] },
+  project_gateway: { ok: 'boolean', action: ['list', 'read', 'write', 'other'] },
   oauth_register: { ok: 'boolean', code: OAUTH_ERROR_CODES },
   oauth_authorize_redirect: { ok: 'boolean', code: OAUTH_ERROR_CODES },
   oauth_approval: { ok: 'boolean', code: OAUTH_ERROR_CODES },

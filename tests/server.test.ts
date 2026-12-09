@@ -1933,7 +1933,7 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
   const connector = await list('Claude-User (claude-code/2.1.0; +https://support.anthropic.com/)');
   assert.deepEqual(connector.map(tool => tool.name).sort(), [
     'account_setup', 'account_status', 'addon_list', 'docs_search', 'organization_create',
-    'project_create', 'project_list', 'spala_help', 'spala_start', 'template_list',
+    'project_call', 'project_create', 'project_list', 'project_read', 'project_tools', 'spala_help', 'spala_start', 'template_list',
   ]);
   for (const tool of connector) {
     assert.doesNotMatch(tool.description || '', /installer|workspace binding|project MCP|handoff|mcp-install|argv/i, tool.name);

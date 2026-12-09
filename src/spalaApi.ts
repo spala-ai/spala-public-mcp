@@ -52,6 +52,22 @@ export function isProjectProvisioningFailed(status: string): boolean {
 
 export type PreparedProjectMcpHandoff = ProjectMcpHandoff & {
   bootstrapConsumeUrl?: string;
+  /** Id of the project MCP token behind the bootstrap; used only by the server-side gateway to revoke it later. */
+  tokenId?: string;
+};
+
+/** Project MCP clients. 'gateway' = mcp.spala.ai itself redeems the PKCE-bound bootstrap for claude.ai. */
+export type ProjectMcpClient = 'codex' | 'roo' | 'claude-code' | 'cursor' | 'a2a' | 'gateway';
+
+export type ProjectMcpPrepareOptions = {
+  /** Gateway only: earlier gateway token ids for this user and project, revoked with the fresh builder session. */
+  revokeTokenIds?: string[];
+};
+
+export type ConsumedProjectMcpBootstrap = {
+  accessToken: string;
+  mcpUrl: string;
+  expiresAt?: string;
 };
 
 export type ProjectBootstrapProof = {
@@ -95,10 +111,16 @@ export type SpalaApiClient = {
   getProjectHandoff(projectId: string): Promise<ProjectMcpHandoff>;
   prepareProjectMcp(
     projectId: string,
-    client: 'codex' | 'roo' | 'claude-code' | 'cursor' | 'a2a',
+    client: ProjectMcpClient,
     bootstrapProof?: ProjectBootstrapProof,
     toolProfile?: ProjectMcpToolProfile,
+    options?: ProjectMcpPrepareOptions,
   ): Promise<PreparedProjectMcpHandoff>;
+  /** Gateway only: redeem a PKCE-bound project bootstrap on the server. The token never leaves this process. */
+  consumeProjectMcpBootstrap(
+    prepared: PreparedProjectMcpHandoff,
+    codeVerifier: string,
+  ): Promise<ConsumedProjectMcpBootstrap>;
 };
 
 export const DEFAULT_PROJECT_MCP_SCOPE = 'builder,project,data';
@@ -1000,7 +1022,7 @@ export function createSpalaApiClient(
   const requestProjectJson = async (
     url: URL,
     projectAccessToken: string,
-    method: 'POST',
+    method: 'POST' | 'DELETE',
     body?: Record<string, unknown>,
     options: { authorization?: boolean; sensitiveTokens?: string[] } = {},
   ): Promise<unknown> => {
@@ -1286,7 +1308,7 @@ export function createSpalaApiClient(
       return verifiedProjectHandoff(payload, id);
     },
 
-    async prepareProjectMcp(projectIdValue, client, bootstrapProof, toolProfile = 'full') {
+    async prepareProjectMcp(projectIdValue, client, bootstrapProof, toolProfile = 'full', prepareOptions = {}) {
       const id = normalizeProjectId(projectIdValue);
       const handoffPath = PUBLIC_MCP_PLATFORM_ROUTES.projectHandoff(id);
       const profileAwareHandoffPath = toolProfile === 'guided'
@@ -1547,7 +1569,7 @@ export function createSpalaApiClient(
 
       // Claude Code first prepares its verifier locally. The second call carries
       // only the S256 challenge and creates the claim that installer can redeem.
-      if (client === 'claude-code' && !bootstrapProof) {
+      if ((client === 'claude-code' || client === 'gateway') && !bootstrapProof) {
         return {
           projectId: preparedHandoff.projectId,
           projectName: preparedHandoff.projectName,
@@ -1560,7 +1582,8 @@ export function createSpalaApiClient(
       }
 
       let instructionSession: unknown;
-      const verifierBoundClaim = client === 'claude-code';
+      // Claude Code and the mcp.spala.ai gateway both bind the bootstrap to a verifier only they hold.
+      const verifierBoundClaim = client === 'claude-code' || client === 'gateway';
       if (verifierBoundClaim && !/^[A-Za-z0-9_-]{43}$/.test(bootstrapProof?.challenge || '')) {
         throw new SpalaApiError({
           category: 'invalid_upstream_response',
@@ -1633,6 +1656,30 @@ export function createSpalaApiClient(
         });
       }
 
+      const sessionRecord = instructionSession && typeof instructionSession === 'object' && !Array.isArray(instructionSession)
+        ? instructionSession as Record<string, unknown>
+        : {};
+      const tokenId = client === 'gateway' && typeof sessionRecord['tokenId'] === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(sessionRecord['tokenId'])
+        ? sessionRecord['tokenId']
+        : undefined;
+      if (client === 'gateway') {
+        // Revoke earlier gateway tokens for this user and project with the fresh builder session.
+        // Failures are ignored: the old token stays bound to this user and project until it expires.
+        for (const staleTokenId of (prepareOptions.revokeTokenIds || []).filter(value => /^[A-Za-z0-9_-]{1,128}$/.test(value) && value !== tokenId)) {
+          try {
+            await requestProjectJson(
+              projectRuntimeEndpoint(runtimeBaseUrl!, `/mcp/auth/tokens/${encodeURIComponent(staleTokenId)}`),
+              runtimeBuilderToken,
+              'DELETE',
+              undefined,
+              { sensitiveTokens },
+            );
+          } catch {
+            // best effort
+          }
+        }
+      }
+
       return {
         projectId: preparedHandoff.projectId,
         projectName: preparedHandoff.projectName,
@@ -1642,6 +1689,37 @@ export function createSpalaApiClient(
         mcpUrl,
         manifestUrl,
         bootstrapConsumeUrl,
+        ...(tokenId ? { tokenId } : {}),
+      };
+    },
+
+    async consumeProjectMcpBootstrap(prepared, codeVerifier) {
+      if (!prepared.bootstrapConsumeUrl || !/^[A-Za-z0-9_-]{43,128}$/.test(codeVerifier)) {
+        throw new SpalaApiError({ category: 'invalid_upstream_response', code: 'invalid_project_bootstrap_proof', message: 'The project authorization could not be completed.' });
+      }
+      const consumeUrl = new URL(prepared.bootstrapConsumeUrl);
+      const projectOrigin = new URL(prepared.projectUrl).origin;
+      if (consumeUrl.origin !== projectOrigin) {
+        throw new SpalaApiError({ category: 'invalid_upstream_response', code: 'invalid_project_bootstrap_material', message: 'The project backend returned an untrusted authorization address.' });
+      }
+      let payload: unknown;
+      try {
+        payload = await requestProjectJson(consumeUrl, '', 'POST', { codeVerifier }, { authorization: false });
+      } catch (error) {
+        rethrowProjectStage(error, 'project_bootstrap_consume_failed');
+      }
+      const record = payload && typeof payload === 'object' && !Array.isArray(payload) ? payload as Record<string, unknown> : {};
+      const accessToken = typeof record['access_token'] === 'string' ? record['access_token'] : '';
+      const mcpUrlValue = typeof record['mcp_url'] === 'string' ? record['mcp_url'] : '';
+      let mcpUrl: URL | undefined;
+      try { mcpUrl = new URL(mcpUrlValue); } catch { mcpUrl = undefined; }
+      if (!accessToken || /\s/.test(accessToken) || !mcpUrl || mcpUrl.origin !== projectOrigin || mcpUrl.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(mcpUrl.hostname)) {
+        throw new SpalaApiError({ category: 'invalid_upstream_response', code: 'invalid_project_bootstrap_material', message: 'The project backend returned an invalid authorization result.' });
+      }
+      return {
+        accessToken,
+        mcpUrl: mcpUrl.toString(),
+        ...(typeof record['expires_at'] === 'string' ? { expiresAt: record['expires_at'] } : {}),
       };
     },
   };
