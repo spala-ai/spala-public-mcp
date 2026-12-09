@@ -1713,7 +1713,15 @@ export function createSpalaApiClient(
       const mcpUrlValue = typeof record['mcp_url'] === 'string' ? record['mcp_url'] : '';
       let mcpUrl: URL | undefined;
       try { mcpUrl = new URL(mcpUrlValue); } catch { mcpUrl = undefined; }
-      if (!accessToken || /\s/.test(accessToken) || !mcpUrl || mcpUrl.origin !== projectOrigin || mcpUrl.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(mcpUrl.hostname)) {
+      // The redeemed address must be the exact project MCP endpoint the platform handed over, not merely the same host:
+      // shared runtimes serve many projects from one origin.
+      let expectedPath: string | undefined;
+      try { expectedPath = prepared.mcpUrl ? new URL(prepared.mcpUrl).pathname.replace(/\/+$/, '') : undefined; } catch { expectedPath = undefined; }
+      if (
+        !accessToken || /\s/.test(accessToken) || !mcpUrl || mcpUrl.origin !== projectOrigin
+        || !expectedPath || mcpUrl.pathname.replace(/\/+$/, '') !== expectedPath
+        || mcpUrl.protocol !== 'https:' && !['localhost', '127.0.0.1'].includes(mcpUrl.hostname)
+      ) {
         throw new SpalaApiError({ category: 'invalid_upstream_response', code: 'invalid_project_bootstrap_material', message: 'The project backend returned an invalid authorization result.' });
       }
       return {

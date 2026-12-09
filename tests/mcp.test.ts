@@ -1752,11 +1752,15 @@ test('public addon_list exposes Telegram CRM integration through MCP', async () 
 type GatewayCall = { kind: 'prepare' | 'consume' | 'connect' | 'list' | 'call'; detail: Record<string, unknown> };
 
 const gatewayProjectTools = [
-  { name: 'project_get_state', description: 'State', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
-  { name: 'builder_apply_step_script', description: 'Apply', inputSchema: { type: 'object' }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: 'builder_delete_model', description: 'Delete', inputSchema: { type: 'object' }, annotations: { destructiveHint: true } },
-  { name: 'data_create', description: 'Create record', inputSchema: { type: 'object' }, annotations: {} },
-  { name: 'data_list', description: 'List records', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+  { name: 'project_get_state', description: 'State', inputSchema: { type: 'object' } },
+  { name: 'builder_apply_step_script', description: 'Apply', inputSchema: { type: 'object' } },
+  { name: 'builder_delete_model', description: 'Delete', inputSchema: { type: 'object' } },
+  { name: 'data_create', description: 'Create record', inputSchema: { type: 'object' } },
+  { name: 'data_list', description: 'List records', inputSchema: { type: 'object' } },
+  // A read-only claim from the project is not trusted: unknown names are never offered.
+  { name: 'brand_new_tool', description: 'Unknown', inputSchema: { type: 'object' }, annotations: { readOnlyHint: true } },
+  { name: 'project_prepare_runtime_export', description: 'Export', inputSchema: { type: 'object' } },
+  { name: 'big_never', description: 'x', inputSchema: { type: 'object' } },
 ];
 
 function gatewayHarness(options: { failFirstCallWith401?: boolean } = {}) {
@@ -1782,6 +1786,7 @@ function gatewayHarness(options: { failFirstCallWith401?: boolean } = {}) {
         async callTool(name, args) {
           calls.push({ kind: 'call', detail: { name, args, token } });
           if (failNext) { failNext = false; throw Object.assign(new Error('HTTP 401 Unauthorized'), { code: 401 }); }
+          if ((args as Record<string, unknown>).huge) return { content: [{ type: 'text', text: 'x'.repeat(600 * 1024) }] };
           return { content: [{ type: 'text', text: `ran ${name}` }] };
         },
         async close() {},
@@ -1835,15 +1840,17 @@ test('project_read only runs read-only project tools; project_call runs changes;
     const change = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: { script: 'x' } } });
     assert.equal(resultText(change), 'ran builder_apply_step_script');
 
-    for (const blocked of ['builder_delete_model', 'data_create']) {
+    for (const blocked of ['builder_delete_model', 'data_create', 'brand_new_tool', 'project_prepare_runtime_export', 'project_connections_configure', 'mcp_get_onboarding', 'frontend_upload_zip']) {
       const refused = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: blocked } });
       assert.equal(refused.isError, true);
       assert.equal(resultJson(refused).error, 'project_tool_not_available');
     }
-    const missing = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'no_such_tool' } });
+    const missing = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'project_publish' } });
     assert.equal(resultJson(missing).error, 'project_tool_not_found');
+    const huge = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list', arguments: { huge: true } } });
+    assert.equal(resultJson(huge).error, 'project_result_too_large');
   });
-  assert.deepEqual(calls.filter(call => call.kind === 'call').map(call => call.detail.name), ['project_get_state', 'builder_apply_step_script']);
+  assert.deepEqual(calls.filter(call => call.kind === 'call').map(call => call.detail.name), ['project_get_state', 'builder_apply_step_script', 'data_list']);
   assert.equal(calls.filter(call => call.kind === 'prepare').length, 1, 'one handover is reused for the same user and project');
 });
 
@@ -1882,4 +1889,26 @@ test('project gateway tools need sign-in and are not offered to coding agents', 
     const names = (await full.listTools()).tools.map(tool => tool.name);
     for (const name of ['project_tools', 'project_read', 'project_call']) assert.ok(!names.includes(name), name);
   });
+});
+
+test('a failed project tool is never re-run because of its error text; only a transport 401 re-mints', async () => {
+  let attempts = 0;
+  const api = apiStub({
+    async prepareProjectMcp(projectId) { return { ...handoff, projectId, bootstrapConsumeUrl: 'https://project-one.example/mcp/agent-instructions/s/consume', tokenId: 't' }; },
+    async consumeProjectMcpBootstrap() { return { accessToken: 'mcp_x', mcpUrl: 'https://project-one.example/mcp' }; },
+  });
+  const gateway = new ProjectGateway({
+    connector: async () => ({
+      async listTools() { return gatewayProjectTools; },
+      async callTool() { attempts += 1; throw new Error('step failed: upstream said 401 Unauthorized'); },
+      async close() {},
+    }),
+  });
+  await withConnectorClient(api, gateway, async client => {
+    const failed = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script' } });
+    assert.equal(failed.isError, true);
+    assert.equal(resultJson(failed).error, 'project_gateway_failed');
+    assert.ok(!JSON.stringify(resultJson(failed)).includes('401'), 'raw project errors are not passed on');
+  });
+  assert.equal(attempts, 1);
 });

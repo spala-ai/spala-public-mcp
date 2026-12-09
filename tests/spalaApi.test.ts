@@ -2146,4 +2146,9 @@ test('gateway preparation binds the claim to a server verifier, revokes the prev
     /untrusted authorization address/,
   );
   await assert.rejects(api.consumeProjectMcpBootstrap(prepared, 'short'), /could not be completed/);
+  // Same host, another project's MCP path (shared runtime): refused.
+  await assert.rejects(
+    api.consumeProjectMcpBootstrap({ ...prepared, mcpUrl: `${projectUrl}/other-project/mcp?scope=builder,project,data` }, verifier),
+    /invalid authorization result/,
+  );
 });

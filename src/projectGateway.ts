@@ -45,20 +45,57 @@ type Session = {
   tools?: ProjectToolInfo[];
 };
 
-/** Tools never offered through the gateway in v1: deletions and direct data writes. */
+/**
+ * Allow-list of project tools offered through the gateway. Project tools carry no read-only
+ * annotations, so classification is by name and fails closed: a tool that matches neither list
+ * is not offered at all, and a new project tool stays unavailable here until it is added.
+ *
+ * Not offered: deletions, direct record writes, uninstall/remove/revoke/rollback, connection
+ * credentials, runtime export and deployment (they return download capabilities or need a local
+ * machine), frontend uploads, installer onboarding text and multi-project switching.
+ */
+const READ_TOOL_PATTERNS: RegExp[] = [
+  /^spala_(start|help)$/,
+  /^mcp_(list_skills|get_skill)$/,
+  /^step_script_(validate|to_json)$/,
+  /^builder_(list|get)_[a-z_]+$/,
+  /^builder_preview_(operation_plan|step_script)$/,
+  /^project_get_(task_history|app_mcp|builder_context|runtime_limits|state|env_requirements|graph|resource_semantics_requirements|publish_status|sdk)$/,
+  /^project_graph_(review|impact|recent_failures)$/,
+  /^project_validate$/,
+  /^project_memory_(search|stats)$/,
+  /^addons_(list|search|get|adaptation_schema|adaptation_preview)$/,
+  /^frontend_get_hosting_status$/,
+  /^template_(suggest|preview)$/,
+  /^data_list$/,
+];
+
+const WRITE_TOOL_PATTERNS: RegExp[] = [
+  /^builder_(create|update)_(endpoint|model|flow|trigger|task|agent|channel)$/,
+  /^builder_apply_(operation_plan|step_script)$/,
+  /^builder_(patch_logic_steps|continue_write_operation)$/,
+  /^addons_(adapt|install|configure|enable|disable|add_components|upgrade)$/,
+  /^project_(add_allowed_origins|update_config|test_review|apply_repairs|publish|run_endpoint)$/,
+  /^project_memory_(add|approve|archive)$/,
+  /^template_apply$/,
+];
+
+export function gatewayToolMode(name: string): 'read' | 'write' | undefined {
+  if (READ_TOOL_PATTERNS.some(pattern => pattern.test(name))) return 'read';
+  if (WRITE_TOOL_PATTERNS.some(pattern => pattern.test(name))) return 'write';
+  return undefined;
+}
+
 export function isGatewayBlockedTool(name: string): boolean {
-  return /(^|_)delete($|_)/.test(name)
-    || /_uninstall$/.test(name)
-    || /_remove(_|$)/.test(name)
-    || /_revoke$/.test(name)
-    || /^data_(create|update|delete)$/.test(name)
-    || /_rollback_/.test(name)
-    || /^mcp_(connect|disconnect|switch_project|list_projects)$/.test(name);
+  return gatewayToolMode(name) === undefined;
 }
 
 export function isReadOnlyProjectTool(tool: ProjectToolInfo): boolean {
-  return tool.annotations?.['readOnlyHint'] === true && tool.annotations?.['destructiveHint'] !== true;
+  return gatewayToolMode(tool.name) === 'read';
 }
+
+/** Upper bound for one forwarded tool result, so a project cannot exhaust this server or the chat. */
+export const MAX_PROJECT_RESULT_BYTES = 512 * 1024;
 
 export const sdkProjectConnector: ProjectConnector = async (mcpUrl, accessToken) => {
   const transport = new StreamableHTTPClientTransport(new URL(mcpUrl), {
@@ -114,8 +151,9 @@ export class ProjectGateway {
 
   constructor(options: ProjectGatewayOptions = {}) {
     this.connector = options.connector || sdkProjectConnector;
-    this.maxSessionAgeMs = options.maxSessionAgeMs ?? 8 * 60 * 60 * 1000;
-    this.idleMs = options.idleMs ?? 60 * 60 * 1000;
+    // Short lifetimes bound how long a cached session outlives a removed project membership.
+    this.maxSessionAgeMs = options.maxSessionAgeMs ?? 30 * 60 * 1000;
+    this.idleMs = options.idleMs ?? 15 * 60 * 1000;
     this.maxSessions = options.maxSessions ?? 500;
     this.now = options.now || Date.now;
   }
@@ -224,7 +262,11 @@ export class ProjectGateway {
       if (mode === 'read' && !isReadOnlyProjectTool(tool)) {
         throw new ProjectGatewayError('project_tool_not_read_only', `${name} can change the project. Use project_call for it.`);
       }
-      return await session.connection.callTool(name, args);
+      const result = await session.connection.callTool(name, args);
+      if (Buffer.byteLength(JSON.stringify(result.content ?? [])) > MAX_PROJECT_RESULT_BYTES) {
+        throw new ProjectGatewayError('project_result_too_large', `${name} returned more than this connector can pass on. Narrow the request (for example a smaller limit or one resource) and try again.`);
+      }
+      return result;
     });
   }
 
@@ -240,11 +282,10 @@ export class ProjectGatewayError extends Error {
   }
 }
 
+/** Only an HTTP 401 from the project transport counts; error text is never inspected, so a tool is not re-run by accident. */
 function isAuthorizationFailure(error: unknown): boolean {
-  const record = error as { code?: unknown; status?: unknown; message?: unknown } | null;
-  if (!record) return false;
-  if (record.code === 401 || record.status === 401) return true;
-  return typeof record.message === 'string' && /\b401\b|unauthori[sz]ed|invalid_token/i.test(record.message);
+  const record = error as { code?: unknown } | null;
+  return !!record && record.code === 401;
 }
 
 export const projectGateway = new ProjectGateway();
