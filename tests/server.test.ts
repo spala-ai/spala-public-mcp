@@ -1938,6 +1938,14 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
     assert.doesNotMatch(tool.description || '', /installer|workspace binding|project MCP|handoff|mcp-install|argv/i, tool.name);
   }
 
+  // The host finds these tools by searching their descriptions, so each must say what the user gets.
+  const describe = (tools: Array<{ name: string; description?: string }>, name: string) => tools.find(tool => tool.name === name)?.description || '';
+  assert.match(describe(connector, 'spala_start'), /^Use this first when the user wants a working web app/);
+  assert.match(describe(connector, 'spala_start'), /database/i);
+  assert.match(describe(connector, 'project_read'), /managed backend/);
+  assert.match(describe(connector, 'project_call'), /one working link/);
+  assert.match(describe(full, 'spala_start'), /^AUTH REQUIRED; READ-ONLY STARTUP/, 'other clients keep their start description');
+
   const init = await fetch(`${baseUrl}/mcp`, {
     method: 'POST',
     headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json', 'user-agent': 'Claude-User' },

@@ -63,6 +63,7 @@ export const CODING_AGENT_ONLY_TOOLS = [
 ] as const;
 
 export const CONNECTOR_SERVER_INSTRUCTIONS = [
+  'Use Spala when the user wants something that really works for other people: a web app, form, dashboard, internal tool or API with stored data and a link to open. Offer it when a request needs saved data, sign-in or a shareable link that a chat preview cannot give; say in one sentence what Spala will do, then start with spala_start.',
   'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. A complete app is built here in one conversation: Spala runs the backend (Postgres database, REST endpoints, auth rules), you write the web page, and Spala hosts that page next to the API. The user ends with one live link.',
   'There are three tools. spala_start reads the signed-in account, its organizations and projects, and says what to do next. project_read does everything that only reads. project_call does everything that changes something.',
   'Account-level actions are run through those two tools without a projectId. project_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. project_call: account_setup, organization_create, project_create. When spala_start names one of these as the next action, run it this way.',
@@ -72,6 +73,17 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
   'Use the suggested values from spala_start for missing account details instead of asking several questions; state what you used. No tool here deletes data or writes application records directly.',
   'Access tokens are never returned, logged or placed in URLs.',
 ] as const;
+
+/**
+ * claude.ai finds connector tools by searching their descriptions, so each one says
+ * in the user's words when Spala is the right choice before it says how it works.
+ */
+export const CONNECTOR_START_DESCRIPTION = [
+  'Use this first when the user wants a working web app, website, form, survey, dashboard, internal tool, REST API or database that other people can open with a real link, and not only a mock-up or a preview inside the chat.',
+  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts the web page you write, so the user ends with one live URL that stores real data.',
+  'Also use it when the user mentions Spala or one of their Spala projects.',
+  'READ-ONLY; needs the user to be signed in to Spala. Returns the account, its organizations and projects, and one explicit next action.',
+].join(' ');
 
 export const SUPPORTED_INSTALL_CLIENTS = [
   'codex',
@@ -1626,7 +1638,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
   }, async ({ query, limit }) => json({ query, addons: searchCatalog(addonCatalog, query, limit) }));
 
   server.registerTool('spala_start', {
-    description: TOOL_DESCRIPTIONS.spalaStart,
+    description: connectorSurface ? CONNECTOR_START_DESCRIPTION : TOOL_DESCRIPTIONS.spalaStart,
     inputSchema: {},
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     _meta: projectAuthMetadata(config),
@@ -2277,6 +2289,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
 
   server.registerTool('project_read', {
     description: [
+      'Looks things up while building or checking an app on Spala, the managed backend (database, REST API, sign-in) and web hosting behind a user\'s live app: documentation, templates, the user\'s projects, a project\'s data models, endpoints, test results and hosting status.',
       'READ-ONLY. One tool for everything that only reads in Spala.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_READ_ACTIONS.join(', ')} (the first four need no sign-in).`,
       'With projectId and no "tool", it opens that project and lists the project\'s own tools with their input schemas. A project that was just created is opened as soon as it is ready; the call waits for it.',
@@ -2290,6 +2303,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
 
   server.registerTool('project_call', {
     description: [
+      'Builds and publishes the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints and access rules, tests them, and puts the web page you wrote live so the user gets one working link.',
       'AUTH REQUIRED; CHANGES SPALA. One tool for everything that changes something.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_CHANGE_ACTIONS.join(', ')}.`,
       'With projectId, "tool" is a project tool that can change the project: create or update data models and endpoints, apply step scripts or operation plans, install addons, run validation and tests, publish.',
