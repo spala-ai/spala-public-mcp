@@ -1959,6 +1959,7 @@ test('site_publish builds the archive server-side, activates it and returns only
     assert.equal(body.url, 'https://project-one.example/');
     assert.deepEqual(body.files, ['index.html', 'assets/app.js']);
     assert.ok(!JSON.stringify(body).includes('secretcap'), 'the signed preview link is not passed on');
+    assert.match(body.next, /Do not fetch the link/, 'the result steers the model away from a fetch its host refuses');
 
     const viaRead = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [{ path: 'index.html', content: 'x' }] } } });
     assert.equal(resultJson(viaRead).error, 'wrong_tool');

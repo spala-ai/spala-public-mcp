@@ -2235,7 +2235,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
         url: site.url,
         files: site.files,
         ...(site.warnings.length ? { warnings: site.warnings } : {}),
-        next: 'Give the user this link. Open questions about the page are answered by changing the files and running site_publish again.',
+        next: 'The page is live. Give the user this link now. Do not fetch the link to check it: web fetch tools refuse links that come from a tool result. To check the backend, run project_run_endpoint through project_call, naming each input by its input name. Change the page by sending the files to site_publish again.',
       });
     } catch (error) {
       recordTelemetry('project_gateway', { action: 'site', ok: false });
