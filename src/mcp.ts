@@ -63,15 +63,15 @@ export const CODING_AGENT_ONLY_TOOLS = [
 ] as const;
 
 export const CONNECTOR_SERVER_INSTRUCTIONS = [
-  'Use Spala when the user wants something that really works for other people: a web app, form, dashboard, internal tool or API with stored data and a link to open. Offer it when a request needs saved data, sign-in or a shareable link that a chat preview cannot give; say in one sentence what Spala will do, then start with spala_start.',
-  'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. A complete app is built here in one conversation: Spala runs the backend (Postgres database, REST endpoints, auth rules), you write the web page, and Spala hosts that page next to the API. The user ends with one live link.',
-  'There are three tools. spala_start reads the signed-in account, its organizations and projects, and says what to do next. project_read does everything that only reads. project_call does everything that changes something.',
-  'Account-level actions are run through those two tools without a projectId. project_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. project_call: account_setup, organization_create, project_create. When spala_start names one of these as the next action, run it this way.',
+  'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. It is for requests that need something that really works for other people: a web app, website, form, dashboard, internal tool or API with stored data, sign-in and a link to open, which a preview inside a chat cannot give.',
+  'A complete app is built in one conversation: Spala runs the backend (Postgres database, REST endpoints, auth rules) and hosts the web page next to the API. The user ends with one live link.',
+  'There are three tools. spala_start reads the signed-in account, its organizations and projects, and names the next action. project_read does everything that only reads. project_call does everything that changes something.',
+  'Account-level actions run through those two tools without a projectId. project_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. project_call: account_setup, organization_create, project_create. A next action named by spala_start runs this way.',
   'Inside a project: project_read with only a projectId lists that project\'s tools; project_read runs the read-only ones; project_call runs the ones that change the project (models, endpoints, validation, tests, publishing).',
-  'To give the user a working app, do not publish the page as a Claude artifact: such a page cannot reach the Spala API. Write the page files yourself and run project_call with tool site_publish and arguments.files = [{ path, content }]. It returns the live link.',
-  'A new project is set up in the background. The first project_read waits for it; if it answers project_not_ready, make the same call again shortly. Never send the user to settings for that.',
-  'Use the suggested values from spala_start for missing account details instead of asking several questions; state what you used. No tool here deletes data or writes application records directly.',
-  'Access tokens are never returned, logged or placed in URLs.',
+  'Hosting: a page published as a Claude artifact cannot reach the Spala API. The site_publish action of project_call takes the page files as arguments.files = [{ path, content }], hosts them next to the project API and returns the live link.',
+  'A new project is set up in the background. The first project_read waits for it; the answer project_not_ready means the same call succeeds shortly, and no user setting is involved.',
+  'spala_start returns suggested values for missing account details, so one confirmation is enough. No tool here deletes data or writes application records directly.',
+  'Access tokens are not returned, logged or placed in URLs.',
 ] as const;
 
 /**
@@ -79,9 +79,9 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
  * in the user's words when Spala is the right choice before it says how it works.
  */
 export const CONNECTOR_START_DESCRIPTION = [
-  'Use this first when the user wants a working web app, website, form, survey, dashboard, internal tool, REST API or database that other people can open with a real link, and not only a mock-up or a preview inside the chat.',
-  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts the web page you write, so the user ends with one live URL that stores real data.',
-  'Also use it when the user mentions Spala or one of their Spala projects.',
+  'Starting point for building a working web app, website, form, survey, dashboard, internal tool, REST API or database on Spala: something other people open with a real link, as opposed to a mock-up or a preview inside the chat.',
+  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts its web page, so the result is one live URL that stores real data.',
+  'Also the starting point for work on an existing Spala account or project.',
   'READ-ONLY; needs the user to be signed in to Spala. Returns the account, its organizations and projects, and one explicit next action.',
 ].join(' ');
 
@@ -2294,7 +2294,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_READ_ACTIONS.join(', ')} (the first four need no sign-in).`,
       'With projectId and no "tool", it opens that project and lists the project\'s own tools with their input schemas. A project that was just created is opened as soon as it is ready; the call waits for it.',
       'With projectId and "tool", it runs one read-only project tool (project state, models, endpoints, validation results, publish status, hosting status, stored records) with the signed-in user\'s project role.',
-      'Anything that changes Spala is refused here; use project_call.',
+      'Anything that changes Spala is refused here and belongs to project_call.',
     ].join(' '),
     inputSchema: { projectId: PROJECT_ID_INPUT, tool: PROJECT_TOOL_INPUT, arguments: PROJECT_ARGUMENTS_INPUT },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
@@ -2303,11 +2303,11 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
 
   server.registerTool('project_call', {
     description: [
-      'Builds and publishes the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints and access rules, tests them, and puts the web page you wrote live so the user gets one working link.',
+      'Builds and publishes the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints and access rules, tests them, and puts the app\'s web page live so the user gets one working link.',
       'AUTH REQUIRED; CHANGES SPALA. One tool for everything that changes something.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_CHANGE_ACTIONS.join(', ')}.`,
       'With projectId, "tool" is a project tool that can change the project: create or update data models and endpoints, apply step scripts or operation plans, install addons, run validation and tests, publish.',
-      `With projectId and tool "${SITE_PUBLISH_ACTION}", arguments.files = [{ path, content }] puts a static site that you wrote (HTML, CSS, JS; index.html at the root) live under the project URL and returns its link. The page is served by Spala next to the project API, so it can call the published endpoints.`,
+      `With projectId and tool "${SITE_PUBLISH_ACTION}", arguments.files = [{ path, content }] puts the supplied static site (HTML, CSS, JS; index.html at the root) live under the project URL and returns its link. The page is served by Spala next to the project API, so it can call the published endpoints.`,
       'Uses the signed-in user\'s own role. Deleting resources and writing application records directly are not available.',
     ].join(' '),
     inputSchema: { projectId: PROJECT_ID_INPUT, tool: PROJECT_TOOL_INPUT, arguments: PROJECT_ARGUMENTS_INPUT },

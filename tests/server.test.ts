@@ -1940,7 +1940,13 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
 
   // The host finds these tools by searching their descriptions, so each must say what the user gets.
   const describe = (tools: Array<{ name: string; description?: string }>, name: string) => tools.find(tool => tool.name === name)?.description || '';
-  assert.match(describe(connector, 'spala_start'), /^Use this first when the user wants a working web app/);
+  assert.match(describe(connector, 'spala_start'), /^Starting point for building a working web app/);
+  // The directory review refuses descriptions that instruct the model, so these stay statements of fact.
+  for (const tool of connector) {
+    for (const pattern of [/\bdo not\b/i, /\bnever\b/i, /\balways\b/i, /\byou\b/i, /\buse (?:this|it|project )?\s*[a-z]+_[a-z_]+/i, /\buse this\b/i, /\bmust\b/i]) {
+      assert.doesNotMatch(tool.description || '', pattern, `${tool.name} directory-safe description`);
+    }
+  }
   assert.match(describe(connector, 'spala_start'), /database/i);
   assert.match(describe(connector, 'project_read'), /managed backend/);
   assert.match(describe(connector, 'project_call'), /one working link/);
