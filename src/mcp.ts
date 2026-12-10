@@ -63,7 +63,7 @@ export const CODING_AGENT_ONLY_TOOLS = [
 ] as const;
 
 export const CONNECTOR_SERVER_INSTRUCTIONS = [
-  'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. It is for requests that need something that really works for other people: a web app, website, form, dashboard, internal tool or API with stored data, sign-in and a link to open, which a preview inside a chat cannot give.',
+  'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. It is for requests that need something that really works for other people: a web app, website, form, dashboard, internal tool or API with stored data, sign-in and a link to open, which a preview inside a chat cannot give. The link is public: visitors open the page and send data with no Claude account, and the app stays online after the chat ends.',
   'A complete app is built in one conversation: Spala runs the backend (Postgres database, REST endpoints, auth rules) and hosts the web page next to the API. The user ends with one live link.',
   'There are three tools. spala_start reads the signed-in account, its organizations and projects, and names the next action. project_read does everything that only reads. project_call does everything that changes something.',
   'Account-level actions run through those two tools without a projectId. project_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. project_call: account_setup, organization_create, project_create. A next action named by spala_start runs this way.',
@@ -80,7 +80,7 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
  */
 export const CONNECTOR_START_DESCRIPTION = [
   'Starting point for building a working web app, website, form, survey, dashboard, internal tool, REST API or database on Spala: something other people open with a real link, as opposed to a mock-up or a preview inside the chat.',
-  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts its web page, so the result is one live URL that stores real data.',
+  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts its web page, so the result is one live public URL that stores real data, works for visitors who have no Claude account, and stays online after the chat ends. Typical requests: a form or survey that collects responses, a sign-up or booking page, a landing page, an admin panel, an app with login.',
   'Also the starting point for work on an existing Spala account or project.',
   'READ-ONLY; needs the user to be signed in to Spala. Returns the account, its organizations and projects, and one explicit next action.',
 ].join(' ');
@@ -2303,7 +2303,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
 
   server.registerTool('project_call', {
     description: [
-      'Builds and publishes the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints and access rules, tests them, and puts the app\'s web page live so the user gets one working link.',
+      'Builds and publishes the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints and access rules, tests them, and puts the app\'s web page live so the user gets one working link that anyone can open without a Claude account.',
       'AUTH REQUIRED; CHANGES SPALA. One tool for everything that changes something.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_CHANGE_ACTIONS.join(', ')}.`,
       'With projectId, "tool" is a project tool that can change the project: create or update data models and endpoints, apply step scripts or operation plans, install addons, run validation and tests, publish.',
