@@ -65,11 +65,11 @@ export const CODING_AGENT_ONLY_TOOLS = [
 export const CONNECTOR_SERVER_INSTRUCTIONS = [
   'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. It is for requests that need something that really works for other people: a web app, website, form, dashboard, internal tool or API with stored data, sign-in and a link to open. The link is public: visitors open the page and send data with no Claude account, and the app stays online after the chat ends.',
   'A complete app is built in one conversation: Spala runs the backend (Postgres database, REST endpoints, auth rules) and hosts the web page next to the API. The user ends with one live link.',
-  'There are three tools. spala_start reads the signed-in account, its organizations and projects, and names the next action. project_read does everything that only reads. project_call does everything that changes something.',
-  'Account-level actions run through those two tools without a projectId. project_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. project_call: account_setup, organization_create, project_create. A next action named by spala_start runs this way.',
-  'Inside a project: project_read with only a projectId lists that project\'s tools; project_read runs the read-only ones; project_call runs the ones that change the project (models, endpoints, validation, tests, publishing).',
-  'Hosting: a page published as a Claude artifact cannot reach the Spala API. The site_publish action of project_call takes the page files as arguments.files = [{ path, content }], hosts them next to the project API and returns the live link.',
-  'A new project is set up in the background. The first project_read waits for it; the answer project_not_ready means the same call succeeds shortly, and no user setting is involved.',
+  'There are four tools. spala_start reads the signed-in account, its organizations and projects, and names the next action. spala_app_read does everything that only reads. spala_app_build creates and changes the backend. spala_website_publish puts the web page live and returns the public link.',
+  'Account-level actions run through spala_app_read and spala_app_build without a projectId. spala_app_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. spala_app_build: account_setup, organization_create, project_create. A next action named by spala_start runs this way.',
+  'Inside a project: spala_app_read with only a projectId lists that project\'s tools; spala_app_read runs the read-only ones; spala_app_build runs the ones that change the project (models, endpoints, validation, tests, publishing).',
+  'Hosting: a page published as a Claude artifact cannot reach the Spala API. spala_website_publish takes projectId and the page files as files = [{ path, content }], hosts them next to the project API and returns the live link.',
+  'A new project is set up in the background. The first spala_app_read waits for it; the answer project_not_ready means the same call succeeds shortly, and no user setting is involved.',
   'spala_start returns suggested values for missing account details, so one confirmation is enough. No tool here deletes data or writes application records directly.',
   'Access tokens are not returned, logged or placed in URLs.',
 ] as const;
@@ -619,8 +619,9 @@ const TOOL_TITLES: Record<string, string> = {
   project_select: 'Select Spala Project',
   project_get_mcp_manifest: 'Get Project MCP Manifest',
   project_get_public_context: 'Get Project Public Context',
-  project_read: 'Read From Spala',
-  project_call: 'Build With Spala',
+  spala_app_read: 'Read App On Spala',
+  spala_app_build: 'Build App On Spala',
+  spala_website_publish: 'Publish App Website',
 };
 
 export function directoryToolDefinitions(config: AppConfig) {
@@ -1455,7 +1456,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     'It also hosts the web page of the app next to its API, so a complete app with one live link can be built in this conversation.',
     '',
     'Here you can search the Spala documentation, templates and addons without signing in. After OAuth sign-in you can check account readiness, list organizations and projects, and create an organization or a project.',
-    'Inside a project, project_read with only a projectId lists what can be done; project_read and project_call run those project tools (models, endpoints, auth rules, validation, tests, publishing) with your own project access, and project_call with tool site_publish puts the page you wrote live.',
+    'Inside a project, spala_app_read with only a projectId lists what can be done; spala_app_read and spala_app_build run those project tools (models, endpoints, auth rules, validation, tests, publishing) with your own project access, and spala_website_publish puts the page you wrote live.',
     '',
     `Dashboard: ${config.dashboardUrl}`,
     `Docs: ${config.docsUrl}`,
@@ -1710,7 +1711,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
             allowCreateProject: true,
             allowCreateOrganization: true,
             ...(connectorSurface
-              ? { afterSelectionTool: 'project_read' }
+              ? { afterSelectionTool: 'spala_app_read' }
               : {
                   afterSelectionTool: 'project_connect',
                   rule: 'Do not automatically choose an existing project unless a valid local .spala/project.json binding identifies it.',
@@ -2138,7 +2139,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     const registered = (server as unknown as { _registeredTools?: Record<string, FoldedTool & { remove(): void }> })._registeredTools || {};
     for (const name of CODING_AGENT_ONLY_TOOLS) registered[name]?.remove();
     // Claude asks the user once per tool name. Account-level tools therefore become actions of
-    // project_read / project_call, so a whole build needs three approvals: start, read, change.
+    // spala_app_read / spala_app_build, so a whole build needs three approvals: start, read, change.
     const folded: Record<string, FoldedTool> = {};
     for (const name of [...CONNECTOR_READ_ACTIONS, ...CONNECTOR_CHANGE_ACTIONS]) {
       const tool = registered[name];
@@ -2157,12 +2158,13 @@ const PROJECT_ID_INPUT = z.string().min(1).max(256).optional().describe('Project
 const PROJECT_TOOL_INPUT = z.string().min(1).max(128).regex(/^[A-Za-z0-9_.-]+$/).optional().describe('Name of the action or project tool to run.');
 const PROJECT_ARGUMENTS_INPUT = z.record(z.unknown()).default({}).describe('Arguments for that action or tool, matching its input schema.');
 
-/** Account-level tools that the connector offers as actions of project_read / project_call instead of as tools of their own. */
+/** Account-level tools that the connector offers as actions of spala_app_read / spala_app_build instead of as tools of their own. */
 export const CONNECTOR_READ_ACTIONS = ['spala_help', 'docs_search', 'template_list', 'addon_list', 'account_status', 'project_list'] as const;
 export const CONNECTOR_CHANGE_ACTIONS = ['account_setup', 'organization_create', 'project_create'] as const;
 /** Read actions that need no sign-in; the HTTP layer lets them through without a bearer token. */
 export const CONNECTOR_ANONYMOUS_READ_ACTIONS = ['spala_help', 'docs_search', 'template_list', 'addon_list'] as const;
 export const SITE_PUBLISH_ACTION = 'site_publish';
+export const SITE_PUBLISH_TOOL = 'spala_website_publish';
 
 const SITE_FILES_INPUT = z.object({
   files: z.array(z.object({
@@ -2204,19 +2206,18 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
   }));
 
   const listProjectTools = async (projectId: string): Promise<ToolResult> => {
-    const who = userOf('project_read');
+    const who = userOf('spala_app_read');
     if (!('userId' in who)) return who;
     try {
       const tools = await gateway.listTools(api!, who.userId, projectId);
       recordTelemetry('project_gateway', { action: 'list', ok: true });
       return json({
         projectId,
-        readTool: 'project_read',
-        changeTool: 'project_call',
+        readTool: 'spala_app_read',
+        changeTool: 'spala_app_build',
         hosting: {
-          action: SITE_PUBLISH_ACTION,
-          runWith: 'project_call',
-          arguments: { files: [{ path: 'index.html', content: '<!doctype html>...' }] },
+          tool: SITE_PUBLISH_TOOL,
+          arguments: { projectId, files: [{ path: 'index.html', content: '<!doctype html>...' }] },
           description: 'Puts a static site (HTML, CSS, JS written by you) live under this project\'s URL and returns the link. Send every file each time; the previous version is replaced.',
         },
         tools: tools.map(tool => ({
@@ -2233,11 +2234,11 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
   };
 
   const publishSite = async (projectId: string, args: Record<string, unknown>): Promise<ToolResult> => {
-    const who = userOf('project_call');
+    const who = userOf(SITE_PUBLISH_TOOL);
     if (!('userId' in who)) return who;
     const parsed = SITE_FILES_INPUT.safeParse(args);
     if (!parsed.success) {
-      return json({ error: 'invalid_arguments', action: SITE_PUBLISH_ACTION, message: 'Send arguments.files as a list of { path, content } objects, with index.html at the root. Use encoding "base64" only for small binary files.' }, true);
+      return json({ error: 'invalid_arguments', tool: SITE_PUBLISH_TOOL, message: 'Send files as a list of { path, content } objects, with index.html at the root. Use encoding "base64" only for small binary files.' }, true);
     }
     try {
       const site = await gateway.publishSite(api!, who.userId, projectId, parsed.data.files);
@@ -2247,7 +2248,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
         url: site.url,
         files: site.files,
         ...(site.warnings.length ? { warnings: site.warnings } : {}),
-        next: 'The page is live. Give the user this link now. Do not fetch the link to check it: web fetch tools refuse links that come from a tool result. To check the backend, run project_run_endpoint through project_call, naming each input by its input name. Change the page by sending the files to site_publish again.',
+        next: 'The page is live. Give the user this link now. Do not fetch the link to check it: web fetch tools refuse links that come from a tool result. To check the backend, run project_run_endpoint through spala_app_build, naming each input by its input name. Change the page by sending the files to spala_website_publish again.',
       });
     } catch (error) {
       recordTelemetry('project_gateway', { action: 'site', ok: false });
@@ -2255,22 +2256,21 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
     }
   };
 
-  const run = (mode: 'read' | 'write', toolName: 'project_read' | 'project_call') => async ({ projectId, tool, arguments: args }: { projectId?: string; tool?: string; arguments: Record<string, unknown> }, extra: unknown) => {
+  const run = (mode: 'read' | 'write', toolName: 'spala_app_read' | 'spala_app_build') => async ({ projectId, tool, arguments: args }: { projectId?: string; tool?: string; arguments: Record<string, unknown> }, extra: unknown) => {
     const actions: readonly string[] = mode === 'read' ? CONNECTOR_READ_ACTIONS : CONNECTOR_CHANGE_ACTIONS;
     const otherActions: readonly string[] = mode === 'read' ? CONNECTOR_CHANGE_ACTIONS : CONNECTOR_READ_ACTIONS;
     if (tool && actions.includes(tool) && folded[tool]) return await runFolded(tool, args || {}, extra);
     if (tool && otherActions.includes(tool)) {
-      return json({ error: 'wrong_tool', message: `${tool} ${mode === 'read' ? 'changes the account; run it with project_call' : 'only reads; run it with project_read'}.` }, true);
+      return json({ error: 'wrong_tool', message: `${tool} ${mode === 'read' ? 'changes the account; run it with spala_app_build' : 'only reads; run it with spala_app_read'}.` }, true);
     }
     if (!projectId) {
       if (!tool && mode === 'read') return json({ actions: actionCatalog(CONNECTOR_READ_ACTIONS), changeActions: actionCatalog(CONNECTOR_CHANGE_ACTIONS), note: 'Pass projectId to list the tools of one project.' });
       return json({ error: 'project_id_required', message: `${tool || 'This call'} needs a projectId. Get one from spala_start or the project_list action.` }, true);
     }
     if (mode === 'read' && !tool) return await listProjectTools(projectId);
-    if (!tool) return json({ error: 'tool_required', message: 'Name the tool to run. project_read with only a projectId lists the tools of that project.' }, true);
-    if (tool === SITE_PUBLISH_ACTION) {
-      if (mode === 'read') return json({ error: 'wrong_tool', message: 'site_publish changes the project; run it with project_call.' }, true);
-      return await publishSite(projectId, args || {});
+    if (!tool) return json({ error: 'tool_required', message: 'Name the tool to run. spala_app_read with only a projectId lists the tools of that project.' }, true);
+    if (tool === SITE_PUBLISH_ACTION || tool === SITE_PUBLISH_TOOL) {
+      return json({ error: 'wrong_tool', message: `Putting a page live has its own tool: ${SITE_PUBLISH_TOOL} with projectId and files = [{ path, content }].` }, true);
     }
     const who = userOf(toolName);
     if (!('userId' in who)) return who;
@@ -2287,31 +2287,41 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
     }
   };
 
-  server.registerTool('project_read', {
+  server.registerTool('spala_app_read', {
     description: [
       'Looks things up while building or checking an app on Spala, the managed backend (database, REST API, sign-in) and web hosting behind a user\'s live app: documentation, templates, the user\'s projects, a project\'s data models, endpoints, test results and hosting status.',
       'READ-ONLY. One tool for everything that only reads in Spala.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_READ_ACTIONS.join(', ')} (the first four need no sign-in).`,
       'With projectId and no "tool", it opens that project and lists the project\'s own tools with their input schemas. A project that was just created is opened as soon as it is ready; the call waits for it.',
       'With projectId and "tool", it runs one read-only project tool (project state, models, endpoints, validation results, publish status, hosting status, stored records) with the signed-in user\'s project role.',
-      'Anything that changes Spala is refused here and belongs to project_call.',
+      'Anything that changes Spala is refused here and belongs to spala_app_build.',
     ].join(' '),
     inputSchema: { projectId: PROJECT_ID_INPUT, tool: PROJECT_TOOL_INPUT, arguments: PROJECT_ARGUMENTS_INPUT },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     _meta: projectAuthMetadata(config),
-  }, run('read', 'project_read'));
+  }, run('read', 'spala_app_read'));
 
-  server.registerTool('project_call', {
+  server.registerTool('spala_app_build', {
     description: [
-      'Builds and publishes the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints and access rules, tests them, and puts the app\'s web page live so the user gets one working link that anyone can open without a Claude account.',
+      'Builds the backend of the user\'s app on Spala: creates the project, its database tables (data models), REST endpoints, sign-in and access rules, tests them and publishes them, so the app stores real data behind one working link.',
       'AUTH REQUIRED; CHANGES SPALA. One tool for everything that changes something.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_CHANGE_ACTIONS.join(', ')}.`,
       'With projectId, "tool" is a project tool that can change the project: create or update data models and endpoints, apply step scripts or operation plans, install addons, run validation and tests, publish.',
-      `With projectId and tool "${SITE_PUBLISH_ACTION}", arguments.files = [{ path, content }] puts the supplied static site (HTML, CSS, JS; index.html at the root) live under the project URL and returns its link. The page is served by Spala next to the project API, so it can call the published endpoints.`,
       'Uses the signed-in user\'s own role. Deleting resources and writing application records directly are not available.',
     ].join(' '),
     inputSchema: { projectId: PROJECT_ID_INPUT, tool: PROJECT_TOOL_INPUT, arguments: PROJECT_ARGUMENTS_INPUT },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     _meta: projectAuthMetadata(config),
-  }, run('write', 'project_call'));
+  }, run('write', 'spala_app_build'));
+
+  server.registerTool(SITE_PUBLISH_TOOL, {
+    description: [
+      'Publishes the website of the user\'s app on Spala and returns its public link: a form, survey, landing page, booking or sign-up page, dashboard or web app that anyone can open without a Claude account, and that stays online after the chat ends.',
+      'AUTH REQUIRED; CHANGES SPALA. files = [{ path, content }] is the static site (HTML, CSS, JS; index.html at the root). Every file is sent each time; the previous version is replaced.',
+      'The page is served by Spala next to the project API, so it can call the project\'s published endpoints with relative URLs.',
+    ].join(' '),
+    inputSchema: { projectId: z.string().min(1).describe('The Spala project that hosts the site.'), files: SITE_FILES_INPUT.shape.files },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    _meta: projectAuthMetadata(config),
+  }, async ({ projectId, files }: { projectId: string; files: unknown }) => await publishSite(projectId, { files }));
 }

@@ -1815,7 +1815,7 @@ async function withConnectorClient<T>(api: SpalaApiClient, gateway: ProjectGatew
 test('project gateway hands over a project server-side with a PKCE bootstrap only it can redeem', async () => {
   const { api, gateway, calls } = gatewayHarness();
   await withConnectorClient(api, gateway, async client => {
-    const listed = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
+    const listed = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1' } });
     const body = resultJson(listed);
     const names = (body.tools as Array<{ name: string; readOnly: boolean }>).map(tool => `${tool.name}:${tool.readOnly}`);
     assert.deepEqual(names, ['project_get_state:true', 'builder_apply_step_script:false', 'data_list:true']);
@@ -1829,31 +1829,31 @@ test('project gateway hands over a project server-side with a PKCE bootstrap onl
   assert.equal(createHash('sha256').update(String(consume.detail.verifier)).digest('base64url'), prepare.detail.challenge);
 });
 
-test('project_read only runs read-only project tools; project_call runs changes; deletes and record writes are refused', async () => {
+test('spala_app_read only runs read-only project tools; spala_app_build runs changes; deletes and record writes are refused', async () => {
   const { api, gateway, calls } = gatewayHarness();
   await withConnectorClient(api, gateway, async client => {
-    const read = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'project_get_state' } });
+    const read = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: 'project_get_state' } });
     assert.equal(resultText(read), 'ran project_get_state');
 
-    const readWrite = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: {} } });
+    const readWrite = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: {} } });
     assert.equal(readWrite.isError, true);
     assert.equal(resultJson(readWrite).error, 'project_tool_not_read_only');
 
-    const change = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: { script: 'x' } } });
+    const change = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script', arguments: { script: 'x' } } });
     assert.equal(resultText(change), 'ran builder_apply_step_script');
 
     for (const blocked of ['builder_delete_model', 'data_create', 'brand_new_tool', 'project_prepare_runtime_export', 'project_connections_configure', 'mcp_get_onboarding', 'frontend_rollback_version']) {
-      const refused = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: blocked } });
+      const refused = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: blocked } });
       assert.equal(refused.isError, true);
       assert.equal(resultJson(refused).error, 'project_tool_not_available');
     }
     // The raw upload tools stay closed; the caller is pointed to the one-step site_publish action instead.
-    const rawUpload = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'frontend_upload_zip' } });
+    const rawUpload = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: 'frontend_upload_zip' } });
     assert.equal(rawUpload.isError, true);
     assert.equal(resultJson(rawUpload).error, 'use_site_publish');
-    const missing = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'project_publish' } });
+    const missing = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: 'project_publish' } });
     assert.equal(resultJson(missing).error, 'project_tool_not_found');
-    const huge = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list', arguments: { huge: true } } });
+    const huge = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: 'data_list', arguments: { huge: true } } });
     assert.equal(resultJson(huge).error, 'project_result_too_large');
   });
   assert.deepEqual(calls.filter(call => call.kind === 'call').map(call => call.detail.name), ['project_get_state', 'builder_apply_step_script', 'data_list']);
@@ -1864,7 +1864,7 @@ test('project gateway sessions are per user and project, and a revoked token is 
   const { api, gateway, calls } = gatewayHarness({ failFirstCallWith401: true });
   const other: SpalaPrincipal = { ...principal, subject: 'user-2', user: { ...principal.user, id: 'user-2' } };
   await withConnectorClient(api, gateway, async client => {
-    const first = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list' } });
+    const first = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: 'data_list' } });
     assert.equal(resultText(first), 'ran data_list');
   });
   const prepares = calls.filter(call => call.kind === 'prepare');
@@ -1874,7 +1874,7 @@ test('project gateway sessions are per user and project, and a revoked token is 
   assert.deepEqual(tokensUsed, ['mcp_secret_1', 'mcp_secret_2']);
 
   await withConnectorClient(api, gateway, async client => {
-    await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'data_list' } });
+    await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: 'data_list' } });
   }, other);
   assert.equal(calls.filter(call => call.kind === 'prepare').length, 3, 'another user never reuses the first user\'s session');
   assert.equal(gateway.size, 2);
@@ -1886,14 +1886,14 @@ test('project gateway tools need sign-in and are not offered to coding agents', 
   const client = new Client({ name: 'anon', version: '1.0.0' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(b); await client.connect(a);
-  const anonymous = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
+  const anonymous = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1' } });
   assert.equal(anonymous.isError, true);
   assert.equal(resultJson(anonymous).error, 'authentication_required');
   await client.close(); await server.close();
 
   await withVerifiedClient(apiStub(), async full => {
     const names = (await full.listTools()).tools.map(tool => tool.name);
-    for (const name of ['project_read', 'project_call']) assert.ok(!names.includes(name), name);
+    for (const name of ['spala_app_read', 'spala_app_build']) assert.ok(!names.includes(name), name);
   });
 });
 
@@ -1911,7 +1911,7 @@ test('a failed project tool is never re-run because of its error text; only a tr
     }),
   });
   await withConnectorClient(api, gateway, async client => {
-    const failed = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script' } });
+    const failed = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: 'builder_apply_step_script' } });
     assert.equal(failed.isError, true);
     assert.equal(resultJson(failed).error, 'project_gateway_failed');
     assert.ok(!JSON.stringify(resultJson(failed)).includes('401'), 'raw project errors are not passed on');
@@ -1920,29 +1920,29 @@ test('a failed project tool is never re-run because of its error text; only a tr
 });
 
 
-test('the connector offers three tools; account actions run through project_read and project_call', async () => {
+test('the connector offers four tools; account actions run through spala_app_read and spala_app_build', async () => {
   const { api, gateway } = gatewayHarness();
   await withConnectorClient(api, gateway, async client => {
     const names = (await client.listTools()).tools.map(tool => tool.name).sort();
-    assert.deepEqual(names, ['project_call', 'project_read', 'spala_start']);
+    assert.deepEqual(names, ['spala_app_build', 'spala_app_read', 'spala_start', 'spala_website_publish']);
 
-    const catalog = resultJson(await client.callTool({ name: 'project_read', arguments: {} }));
+    const catalog = resultJson(await client.callTool({ name: 'spala_app_read', arguments: {} }));
     assert.deepEqual((catalog.actions as Array<{ name: string }>).map(action => action.name), ['spala_help', 'docs_search', 'template_list', 'addon_list', 'account_status', 'project_list']);
     assert.deepEqual((catalog.changeActions as Array<{ name: string }>).map(action => action.name), ['account_setup', 'organization_create', 'project_create']);
 
-    const addons = await client.callTool({ name: 'project_read', arguments: { tool: 'addon_list', arguments: { query: 'Telegram CRM', limit: 5 } } });
+    const addons = await client.callTool({ name: 'spala_app_read', arguments: { tool: 'addon_list', arguments: { query: 'Telegram CRM', limit: 5 } } });
     assert.notEqual(addons.isError, true);
     assert.equal(resultJson(addons).addons[0].id, 'telegram');
 
-    const badArguments = await client.callTool({ name: 'project_read', arguments: { tool: 'addon_list', arguments: { limit: 'many' } } });
+    const badArguments = await client.callTool({ name: 'spala_app_read', arguments: { tool: 'addon_list', arguments: { limit: 'many' } } });
     assert.equal(resultJson(badArguments).error, 'invalid_arguments');
 
-    const changeThroughRead = await client.callTool({ name: 'project_read', arguments: { tool: 'project_create', arguments: { name: 'X' } } });
+    const changeThroughRead = await client.callTool({ name: 'spala_app_read', arguments: { tool: 'project_create', arguments: { name: 'X' } } });
     assert.equal(resultJson(changeThroughRead).error, 'wrong_tool');
-    const readThroughChange = await client.callTool({ name: 'project_call', arguments: { tool: 'project_list' } });
+    const readThroughChange = await client.callTool({ name: 'spala_app_build', arguments: { tool: 'project_list' } });
     assert.equal(resultJson(readThroughChange).error, 'wrong_tool');
 
-    const noProject = await client.callTool({ name: 'project_call', arguments: { tool: 'builder_apply_step_script' } });
+    const noProject = await client.callTool({ name: 'spala_app_build', arguments: { tool: 'builder_apply_step_script' } });
     assert.equal(resultJson(noProject).error, 'project_id_required');
   });
 });
@@ -1950,10 +1950,10 @@ test('the connector offers three tools; account actions run through project_read
 test('site_publish builds the archive server-side, activates it and returns only the live link', async () => {
   const { api, gateway, calls } = gatewayHarness();
   await withConnectorClient(api, gateway, async client => {
-    const published = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [
+    const published = await client.callTool({ name: 'spala_website_publish', arguments: { projectId: 'project-1', files: [
       { path: 'index.html', content: '<!doctype html><title>Feedback</title><script src="assets/app.js"></script>' },
       { path: 'assets/app.js', content: 'fetch("api/feedback")' },
-    ] } } });
+    ] } });
     assert.notEqual(published.isError, true);
     const body = resultJson(published);
     assert.equal(body.url, 'https://project-one.example/');
@@ -1961,15 +1961,18 @@ test('site_publish builds the archive server-side, activates it and returns only
     assert.ok(!JSON.stringify(body).includes('secretcap'), 'the signed preview link is not passed on');
     assert.match(body.next, /Do not fetch the link/, 'the result steers the model away from a fetch its host refuses');
 
-    const viaRead = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [{ path: 'index.html', content: 'x' }] } } });
+    const viaRead = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [{ path: 'index.html', content: 'x' }] } } });
     assert.equal(resultJson(viaRead).error, 'wrong_tool');
+    const viaBuild = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files: [{ path: 'index.html', content: 'x' }] } } });
+    assert.equal(resultJson(viaBuild).error, 'wrong_tool');
+    assert.match(resultJson(viaBuild).message, /spala_website_publish/);
     for (const files of [
       [{ path: 'about.html', content: 'x' }],
       [{ path: 'index.html', content: 'x' }, { path: '../escape.html', content: 'x' }],
       [{ path: 'index.html', content: 'x' }, { path: '/etc/passwd', content: 'x' }],
       [{ path: 'index.html', content: 'x' }, { path: 'INDEX.html', content: 'y' }],
     ]) {
-      const refused = await client.callTool({ name: 'project_call', arguments: { projectId: 'project-1', tool: 'site_publish', arguments: { files } } });
+      const refused = await client.callTool({ name: 'spala_website_publish', arguments: { projectId: 'project-1', files } });
       assert.equal(resultJson(refused).error, 'site_files_invalid', JSON.stringify(files.map(file => file.path)));
     }
   });
@@ -2008,7 +2011,7 @@ test('opening a project that is still being set up waits, then says "not ready" 
 
   const ready = build(2);
   await withConnectorClient(ready.api, ready.gateway, async client => {
-    const listed = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
+    const listed = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1' } });
     assert.notEqual(listed.isError, true);
     assert.ok(Array.isArray(resultJson(listed).tools));
   });
@@ -2016,7 +2019,7 @@ test('opening a project that is still being set up waits, then says "not ready" 
 
   const slow = build(99);
   await withConnectorClient(slow.api, slow.gateway, async client => {
-    const listed = await client.callTool({ name: 'project_read', arguments: { projectId: 'project-1' } });
+    const listed = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1' } });
     const body = resultJson(listed);
     assert.equal(body.error, 'project_not_ready');
     assert.doesNotMatch(String(body.message), /turned off|Settings >/);

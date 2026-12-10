@@ -276,7 +276,7 @@ export class ProjectGateway {
     mode: 'read' | 'write',
   ): Promise<ProjectToolResult> {
     if (/^frontend_(upload_start|upload_zip|validate_upload|preview_upload|activate_upload)$/.test(name)) {
-      throw new ProjectGatewayError('use_site_publish', 'To put a page live, run project_call with tool site_publish and arguments.files = [{ path, content }]. It uploads, checks and activates the site in one step.');
+      throw new ProjectGatewayError('use_site_publish', 'To put a page live, run spala_website_publish with projectId and files = [{ path, content }]. It uploads, checks and activates the site in one step.');
     }
     if (isGatewayBlockedTool(name)) {
       throw new ProjectGatewayError('project_tool_not_available', `${name} is not available through this connector. Deleting resources and writing records directly are done in the Spala dashboard or a coding agent.`);
@@ -285,10 +285,10 @@ export class ProjectGateway {
       if (!session.tools) session.tools = (await session.connection.listTools()).filter(tool => !isGatewayBlockedTool(tool.name));
       const tool = session.tools.find(candidate => candidate.name === name);
       if (!tool) {
-        throw new ProjectGatewayError('project_tool_not_found', `This project has no tool named ${name}. Call project_read with only the projectId to see the available tools.`);
+        throw new ProjectGatewayError('project_tool_not_found', `This project has no tool named ${name}. Call spala_app_read with only the projectId to see the available tools.`);
       }
       if (mode === 'read' && !isReadOnlyProjectTool(tool)) {
-        throw new ProjectGatewayError('project_tool_not_read_only', `${name} can change the project. Use project_call for it.`);
+        throw new ProjectGatewayError('project_tool_not_read_only', `${name} can change the project. Use spala_app_build for it.`);
       }
       const result = await session.connection.callTool(name, args);
       if (Buffer.byteLength(JSON.stringify(result.content ?? [])) > MAX_PROJECT_RESULT_BYTES) {

@@ -51,8 +51,9 @@ const AUTH_TOOL_NAMES = [
   'project_get_mcp_manifest',
   'project_get_public_context',
   'project_tools',
-  'project_read',
-  'project_call',
+  'spala_app_read',
+  'spala_app_build',
+  'spala_website_publish',
   'other',
 ] as const;
 

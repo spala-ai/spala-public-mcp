@@ -1932,7 +1932,7 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
 
   const connector = await list('Claude-User (claude-code/2.1.0; +https://support.anthropic.com/)');
   assert.deepEqual(connector.map(tool => tool.name).sort(), [
-    'project_call', 'project_read', 'spala_start',
+    'spala_app_build', 'spala_app_read', 'spala_start', 'spala_website_publish',
   ]);
   for (const tool of connector) {
     assert.doesNotMatch(tool.description || '', /installer|workspace binding|project MCP|handoff|mcp-install|argv/i, tool.name);
@@ -1948,8 +1948,9 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
     }
   }
   assert.match(describe(connector, 'spala_start'), /database/i);
-  assert.match(describe(connector, 'project_read'), /managed backend/);
-  assert.match(describe(connector, 'project_call'), /one working link/);
+  assert.match(describe(connector, 'spala_app_read'), /managed backend/);
+  assert.match(describe(connector, 'spala_app_build'), /one working link/);
+  assert.match(describe(connector, 'spala_website_publish'), /public link/);
   assert.match(describe(full, 'spala_start'), /^AUTH REQUIRED; READ-ONLY STARTUP/, 'other clients keep their start description');
 
   const init = await fetch(`${baseUrl}/mcp`, {
@@ -1962,7 +1963,7 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
   const instructions = String((JSON.parse(payload) as { result: { instructions?: string } }).result.instructions);
   assert.ok(!instructions.includes('project_connect'));
   assert.ok(instructions.includes('project_create'));
-  assert.ok(instructions.includes('site_publish'));
+  assert.ok(instructions.includes('spala_website_publish'));
 });
 
 test('connector project tools are bearer-gated at the HTTP layer and run signed in for claude.ai', async () => {
@@ -1976,7 +1977,7 @@ test('connector project tools are bearer-gated at the HTTP layer and run signed 
     },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: { projectId: 'project-1', tool: 'project_get_state', arguments: {} } } }),
   });
-  for (const name of ['project_read', 'project_call']) {
+  for (const name of ['spala_app_read', 'spala_app_build']) {
     const anonymous = await call(name);
     assert.equal(anonymous.status, 401, `${name} without bearer`);
     assert.match(anonymous.headers.get('www-authenticate') || '', /^Bearer /);
@@ -1984,7 +1985,7 @@ test('connector project tools are bearer-gated at the HTTP layer and run signed 
 
   const authorization = await authorize('dashboard-valid');
   const token = await responseJson(await redeem(authorization.clientId, authorization.code, authorization.verifier));
-  for (const name of ['project_read', 'project_call']) {
+  for (const name of ['spala_app_read', 'spala_app_build']) {
     const signedIn = await call(name, `Bearer ${token.access_token as string}`);
     assert.equal(signedIn.status, 200, `${name} with bearer`);
     assert.notEqual((await toolBody(signedIn)).error, 'authentication_required', name);
@@ -1995,14 +1996,14 @@ test('connector project tools are bearer-gated at the HTTP layer and run signed 
     headers: { accept: 'application/json, text/event-stream', 'content-type': 'application/json', 'user-agent': 'Claude-User' },
     body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args } }),
   });
-  const publicRead = await action('project_read', { tool: 'spala_help' });
+  const publicRead = await action('spala_app_read', { tool: 'spala_help' });
   assert.equal(publicRead.status, 200, 'public read actions need no sign-in');
   assert.match(String((await publicRead.text())), /Spala/);
   for (const [name, args] of [
-    ['project_read', { tool: 'account_status' }],
-    ['project_read', { tool: 'project_list' }],
-    ['project_read', { tool: 'spala_help', projectId: 'project-1' }],
-    ['project_call', { tool: 'project_create', arguments: { name: 'X' } }],
+    ['spala_app_read', { tool: 'account_status' }],
+    ['spala_app_read', { tool: 'project_list' }],
+    ['spala_app_read', { tool: 'spala_help', projectId: 'project-1' }],
+    ['spala_app_build', { tool: 'project_create', arguments: { name: 'X' } }],
   ] as const) {
     assert.equal((await action(name, args)).status, 401, `${name} ${JSON.stringify(args)} without bearer`);
   }

@@ -128,7 +128,7 @@ const AUTHENTICATED_TOOLS = [
 ] as const;
 // Tools that exist only on the claude.ai connector surface. They need the same bearer check at the HTTP layer:
 // without it the call is served by the anonymous server and the tool reports a sign-in error to a signed-in user.
-const CONNECTOR_AUTHENTICATED_TOOLS = ['project_read', 'project_call'] as const;
+const CONNECTOR_AUTHENTICATED_TOOLS = ['spala_app_read', 'spala_app_build', 'spala_website_publish'] as const;
 const AUTHENTICATED_TOOL_NAMES = new Set<string>([...AUTHENTICATED_TOOLS, ...CONNECTOR_AUTHENTICATED_TOOLS]);
 const MCP_SCOPES = [PUBLIC_MCP_SCOPE];
 const ACCEPTED_PROTOCOL_VERSIONS = ['2025-11-25', '2025-06-18'] as const;
@@ -711,7 +711,7 @@ function requestedToolName(body: unknown): string | null {
   return typeof name === 'string' ? name : null;
 }
 
-/** project_read also carries the public actions (help, documentation, templates, addons); those need no sign-in. */
+/** spala_app_read also carries the public actions (help, documentation, templates, addons); those need no sign-in. */
 function isAnonymousConnectorRead(body: unknown): boolean {
   const args = ((body as { params?: { arguments?: unknown } }).params?.arguments ?? {}) as { projectId?: unknown; tool?: unknown };
   if (!args || typeof args !== 'object' || args.projectId !== undefined) return false;
@@ -721,7 +721,7 @@ function isAnonymousConnectorRead(body: unknown): boolean {
 function isAuthenticatedToolCall(body: unknown): boolean {
   const toolName = requestedToolName(body);
   if (typeof toolName !== 'string' || !AUTHENTICATED_TOOL_NAMES.has(toolName)) return false;
-  return !(toolName === 'project_read' && isAnonymousConnectorRead(body));
+  return !(toolName === 'spala_app_read' && isAnonymousConnectorRead(body));
 }
 
 function bearerCredential(req: Request):
