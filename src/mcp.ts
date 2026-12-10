@@ -80,7 +80,7 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
  */
 export const CONNECTOR_START_DESCRIPTION = [
   'Starting point for building a working web app, website, form, survey, dashboard, internal tool, REST API or database on Spala: something other people open with a real link, as opposed to a mock-up or a preview inside the chat.',
-  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts its web page, so the result is one live public URL that stores real data, works for visitors who have no Claude account, and stays online after the chat ends. Typical requests: a form or survey that collects responses, a sign-up or booking page, a landing page, an admin panel, an app with login.',
+  'Spala gives the app a managed backend (Postgres database, REST endpoints, sign-in and access rules) and hosts its web page, so the result is one live public URL that stores real data, works for visitors who have no Claude account, and stays online after the chat ends. Typical requests: a form or survey that collects responses from customers or the public, a sign-up, waitlist or booking page, a landing page, a customer portal, a tracker or admin panel for a team, an app where people log in.',
   'Also the starting point for work on an existing Spala account or project.',
   'READ-ONLY; needs the user to be signed in to Spala. Returns the account, its organizations and projects, and one explicit next action.',
 ].join(' ');
