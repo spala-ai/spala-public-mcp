@@ -1161,9 +1161,8 @@ export function createSpalaApiClient(
       const firstName = principal.user.firstName || input.firstName?.trim();
       const lastName = principal.user.lastName || input.lastName?.trim();
       const companyName = input.companyName?.trim();
+      // First and last name are optional: only the first workspace needs a name.
       const missingFields = [
-        ...(!firstName ? ['firstName'] : []),
-        ...(!lastName ? ['lastName'] : []),
         ...(principal.organizations.length === 0 && !companyName ? ['companyName'] : []),
       ];
       if (missingFields.length > 0) {
@@ -1173,7 +1172,7 @@ export function createSpalaApiClient(
           message: `Account setup requires: ${missingFields.join(', ')}.`,
         });
       }
-      if (firstName!.length > 120 || lastName!.length > 120 || (companyName?.length || 0) > 120) {
+      if ((firstName?.length || 0) > 120 || (lastName?.length || 0) > 120 || (companyName?.length || 0) > 120) {
         throw new SpalaApiError({
           category: 'request_failed',
           code: 'account_data_too_long',
@@ -1181,11 +1180,11 @@ export function createSpalaApiClient(
         });
       }
 
-      const profileUpdated = !principal.user.firstName || !principal.user.lastName;
+      const profileBody: Record<string, unknown> = {};
+      if (!principal.user.firstName && firstName) profileBody['first_name'] = firstName;
+      if (!principal.user.lastName && lastName) profileBody['last_name'] = lastName;
+      const profileUpdated = Object.keys(profileBody).length > 0;
       if (profileUpdated) {
-        const profileBody: Record<string, unknown> = {};
-        if (!principal.user.firstName) profileBody['first_name'] = firstName;
-        if (!principal.user.lastName) profileBody['last_name'] = lastName;
         await requestJson('PATCH', PUBLIC_MCP_PLATFORM_ROUTES.users, {
           body: profileBody,
         });

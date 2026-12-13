@@ -1335,7 +1335,7 @@ test('generated Claude Code plan binds through the local installer without proje
   }
 });
 
-test('new account setup collects profile and company before first named project creation', async () => {
+test('new company-domain account setup confirms the company before first named project creation', async () => {
   newAccountProfile = undefined;
   newAccountOrganization = undefined;
   const authorization = await authorize('dashboard-new');
@@ -1346,14 +1346,14 @@ test('new account setup collects profile and company before first named project 
   const delegatedAccessToken = latestDelegatedAccessToken();
   assert.deepEqual(initial.accountSetup, {
     state: 'required',
-    missingFields: ['firstName', 'lastName', 'companyName'],
+    missingFields: ['companyName'],
     nextTool: 'account_setup',
   });
   assert.equal(initial.blocked, true);
   assert.deepEqual(initial.gate, {
     state: 'blocked',
     reason: 'account_setup_required',
-    missingFields: ['firstName', 'lastName', 'companyName'],
+    missingFields: ['companyName'],
     suggestedDefaults: { companyName: 'Example' },
     requiredNextAction: 'ask_human_then_call_account_setup',
     nextAssistantResponse: 'Propose suggestedDefaults and ask one concise terminal question to confirm or correct them and to provide any missingFields without a suggestion, then wait for the answer. Do not invent placeholders for values the server did not suggest. Do not include implementation progress or offer to continue other work.',

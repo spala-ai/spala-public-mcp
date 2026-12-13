@@ -302,7 +302,7 @@ test('spala_start gates zero-org accounts to account_setup and requires companyN
   }, incomplete);
 });
 
-test('spala_start still lists existing projects while a profile field is missing', async () => {
+test('a missing first or last name never blocks startup', async () => {
   const missingLastName: SpalaPrincipal = {
     subject: 'name-user',
     user: { id: 'name-user', email: 'pb@example.test', firstName: 'Pavel Example' },
@@ -310,18 +310,12 @@ test('spala_start still lists existing projects while a profile field is missing
   };
   await withVerifiedClient(apiStub(), async client => {
     const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
-    assert.equal(body.phase, 'account_setup_required');
-    assert.deepEqual((body.accountSetup as Record<string, unknown>).missingFields, ['lastName']);
+    assert.equal(body.phase, 'project_choice_required');
+    assert.deepEqual(body.accountSetup, { state: 'ready', missingFields: [] });
     assert.deepEqual(body.projects, [{ id: 'project-1', name: 'Project One', status: 'ready', organizationId: 'org-1' }]);
-    assert.equal(body.projectsUnavailable, undefined);
-  }, missingLastName);
 
-  const failingList = apiStub({ async listProjects() { throw new Error('upstream refused'); } });
-  await withVerifiedClient(failingList, async client => {
-    const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
-    assert.equal(body.phase, 'account_setup_required');
-    assert.equal(body.projects, undefined, 'an unknown list must not be reported as empty');
-    assert.match(String(body.projectsUnavailable), /do not tell the user they have no projects/i);
+    const status = resultJson(await client.callTool({ name: 'account_status', arguments: {} }));
+    assert.notEqual(status.blocked, true);
   }, missingLastName);
 });
 
@@ -386,7 +380,7 @@ test('startup defaults are derived only from the verified principal and omitted 
   assert.match(deriveStartupDefaults(withOrganization, { projectCount: 0 }).projectName || '', /^[A-Za-z]/);
 });
 
-test('spala_start proposes confirmable defaults for a new work-email account without writing anything', async () => {
+test('spala_start proposes a confirmable company name for a new work-email account without writing anything', async () => {
   const setupInputs: unknown[] = [];
   const api = apiStub({
     async setupAccount(input) {
@@ -400,70 +394,107 @@ test('spala_start proposes confirmable defaults for a new work-email account wit
     const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
     assert.equal(body.schemaVersion, 2);
     assert.equal(body.phase, 'account_setup_required');
-    assert.deepEqual(body.accountSetup, { state: 'required', missingFields: ['firstName', 'lastName', 'companyName'] });
-    assert.deepEqual(body.suggestedDefaults, { firstName: 'Anna', lastName: 'Smith', companyName: 'Acme', projectName: 'My first app' });
+    assert.deepEqual(body.accountSetup, { state: 'required', missingFields: ['companyName'] });
+    assert.deepEqual(body.suggestedDefaults, { companyName: 'Acme', firstName: 'Anna', lastName: 'Smith', projectName: 'My first app' });
     const nextAction = body.nextAction as Record<string, unknown>;
     assert.equal(nextAction.tool, 'account_setup');
+    assert.deepEqual(nextAction.requiredFields, ['companyName']);
     assert.deepEqual(nextAction.arguments, {});
-    assert.deepEqual(nextAction.suggestedArguments, { firstName: 'Anna', lastName: 'Smith', companyName: 'Acme' });
+    assert.deepEqual(nextAction.suggestedArguments, { companyName: 'Acme', firstName: 'Anna', lastName: 'Smith' });
     assert.equal(nextAction.confirmWithUser, true);
 
     const status = resultJson(await client.callTool({ name: 'account_status', arguments: {} }));
     const gate = status.gate as Record<string, unknown>;
-    assert.deepEqual(gate.suggestedDefaults, { firstName: 'Anna', lastName: 'Smith', companyName: 'Acme' });
+    assert.deepEqual(gate.missingFields, ['companyName']);
+    assert.deepEqual(gate.suggestedDefaults, { companyName: 'Acme' });
     assert.match(String(gate.nextAssistantResponse), /propose suggestedDefaults.*one concise terminal question.*confirm or correct.*then wait/i);
-    assert.match(String(gate.nextAssistantResponse), /do not invent placeholders for values the server did not suggest/i);
-    assert.match(String(status.next), /propose.*confirm or correct.*missing account fields.*wait/i);
 
-    // Suggestions are never auto-filled: account_setup still needs every missing field as an argument.
+    // The company name is never auto-filled for a company domain: account_setup still needs it as an argument.
     const empty = await client.callTool({ name: 'account_setup', arguments: {} });
     assert.equal(empty.isError, true);
-    assert.deepEqual(resultJson(empty).missingFields, ['firstName', 'lastName', 'companyName']);
-    const partial = await client.callTool({ name: 'account_setup', arguments: { firstName: 'Anna', lastName: 'Smith' } });
-    assert.equal(partial.isError, true);
-    const partialBody = resultJson(partial);
-    assert.deepEqual(partialBody.missingFields, ['companyName']);
-    assert.deepEqual((partialBody.gate as Record<string, unknown>).suggestedDefaults, { companyName: 'Acme' });
-    assert.match(String(partialBody.rule), /user confirmed.*do not invent placeholders/i);
+    assert.deepEqual(resultJson(empty).missingFields, ['companyName']);
+    const namesOnly = await client.callTool({ name: 'account_setup', arguments: { firstName: 'Anna', lastName: 'Smith' } });
+    assert.equal(namesOnly.isError, true);
+    assert.deepEqual(resultJson(namesOnly).missingFields, ['companyName']);
     assert.equal(setupInputs.length, 0);
   }, startupPrincipal({ email: 'anna.smith@acme.io' }));
 });
 
-test('spala_start never proposes a mailbox provider as the workspace', async () => {
-  await withVerifiedClient(apiStub(), async client => {
-    const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
-    assert.deepEqual(body.accountSetup, { state: 'required', missingFields: ['firstName', 'lastName', 'companyName'] });
-    assert.deepEqual(body.suggestedDefaults, { firstName: 'Anna', lastName: 'Smith', companyName: "Anna's workspace", projectName: 'My first app' });
-    assert.doesNotMatch(JSON.stringify(body.suggestedDefaults), /gmail/i);
-  }, startupPrincipal({ email: 'anna.smith@gmail.com' }));
-
-  await withVerifiedClient(apiStub(), async client => {
-    const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
-    assert.deepEqual(body.suggestedDefaults, { projectName: 'My first app' });
-    const nextAction = body.nextAction as Record<string, unknown>;
-    assert.equal('suggestedArguments' in nextAction, false);
-    assert.deepEqual(nextAction.requiredFields, ['firstName', 'lastName', 'companyName']);
-    assert.deepEqual(nextAction.arguments, {});
-    assert.equal(nextAction.confirmWithUser, true);
-
-    const status = resultJson(await client.callTool({ name: 'account_status', arguments: {} }));
-    assert.equal('suggestedDefaults' in (status.gate as Record<string, unknown>), false);
-    assert.match(String((status.gate as Record<string, unknown>).nextAssistantResponse), /^Ask one concise terminal question for exactly missingFields/);
-  }, startupPrincipal({ email: 'cooldev42@gmail.com' }));
-
-  // No email and no names: nothing account-related can be derived, and an existing organization means no project guess either.
-  await withVerifiedClient(apiStub(), async client => {
-    const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
-    assert.equal('suggestedDefaults' in body, false);
-    assert.deepEqual(body.nextAction, {
-      tool: 'account_setup',
-      requiredFields: ['firstName', 'lastName'],
-      arguments: {},
+test('a personal mailbox needs no setup question: the first project call also creates the workspace', async () => {
+  for (const [email, workspaceName, names] of [
+    ['anna.smith@gmail.com', "Anna's workspace", { firstName: 'Anna', lastName: 'Smith' }],
+    ['cooldev42@gmail.com', 'My workspace', {}],
+  ] as const) {
+    const start = startupPrincipal({ email });
+    const setupInputs: unknown[] = [];
+    const projectInputs: unknown[] = [];
+    const api = apiStub({
+      async listProjects() { throw new Error('there is no organization to list yet'); },
+      async setupAccount(input) {
+        setupInputs.push(input);
+        const organization = { id: 'org-personal', name: String(input.companyName) };
+        return {
+          principal: { ...start, organizations: [organization] },
+          organization,
+          profileUpdated: Object.keys(names).length > 0,
+          organizationCreated: true,
+        };
+      },
+      async createProject(input) {
+        projectInputs.push(input);
+        return {
+          organization: { id: 'org-personal', name: workspaceName },
+          project: { id: 'project-new', name: input.name, status: 'creating', organizationId: 'org-personal' },
+        };
+      },
     });
-  }, startupPrincipal({}, [{ id: 'org-1', name: 'Existing' }]));
+    await withVerifiedClient(api, async client => {
+      const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
+      assert.equal(body.phase, 'project_name_required', email);
+      assert.deepEqual(body.accountSetup, { state: 'ready', missingFields: [] });
+      assert.equal(body.suggestedProjectName, 'My first app');
+      assert.doesNotMatch(JSON.stringify(body), /gmail's|Gmail/);
+      const nextAction = body.nextAction as Record<string, unknown>;
+      assert.match(String(nextAction.rule), /from what the user asked to build.*do not ask the user to confirm/i);
+      assert.match(String(nextAction.rule), new RegExp(`creates the personal workspace "${workspaceName}"`));
+      assert.deepEqual({ ...nextAction, rule: undefined }, {
+        type: 'create_first_project',
+        createTool: 'project_create',
+        suggestedProjectName: 'My first app',
+        workspaceName,
+        confirmWithUser: false,
+        rule: undefined,
+      });
+      assert.equal(setupInputs.length, 0, 'spala_start must not write');
+
+      const status = resultJson(await client.callTool({ name: 'account_status', arguments: {} }));
+      assert.notEqual(status.blocked, true);
+
+      const created = resultJson(await client.callTool({ name: 'project_create', arguments: { name: 'Feedback form' } }));
+      assert.equal(created.created, true);
+      assert.deepEqual(created.workspaceCreated, { id: 'org-personal', name: workspaceName });
+      assert.deepEqual(setupInputs, [{ companyName: workspaceName, ...names }]);
+      assert.deepEqual(projectInputs, [{ name: 'Feedback form', organizationId: 'org-personal' }]);
+    }, start);
+  }
 });
 
-test('spala_start suggests only the missing account fields for a user who already has names', async () => {
+test('project_create never invents a workspace for a company-domain account', async () => {
+  const setupInputs: unknown[] = [];
+  const api = apiStub({
+    async setupAccount(input) { setupInputs.push(input); throw new Error('must not be called'); },
+    async createProject() {
+      throw Object.assign(new Error('The account has no organization.'), { code: 'organization_required', status: 403, category: 'request_failed' });
+    },
+  });
+  await withVerifiedClient(api, async client => {
+    const result = await client.callTool({ name: 'project_create', arguments: { name: 'CRM' } });
+    assert.equal(result.isError, true);
+    assert.equal(setupInputs.length, 0);
+  }, startupPrincipal({ email: 'anna.smith@acme.io' }));
+});
+
+test('spala_start suggests only the company name for a company-domain user who already has names', async () => {
   await withVerifiedClient(apiStub(), async client => {
     const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
     assert.deepEqual(body.accountSetup, { state: 'required', missingFields: ['companyName'] });
@@ -471,11 +502,11 @@ test('spala_start suggests only the missing account fields for a user who alread
     assert.deepEqual((body.nextAction as Record<string, unknown>).suggestedArguments, { companyName: 'Acme' });
   }, startupPrincipal({ email: 'anna.smith@acme.io', firstName: 'Hanna', lastName: 'Kovalenko' }));
 
-  // Names missing but an organization exists: projects are unknown at this point, so no project name is proposed.
+  // Names missing but an organization exists: nothing is required.
   await withVerifiedClient(apiStub(), async client => {
     const body = resultJson(await client.callTool({ name: 'spala_start', arguments: {} }));
-    assert.deepEqual(body.accountSetup, { state: 'required', missingFields: ['firstName', 'lastName'] });
-    assert.deepEqual(body.suggestedDefaults, { firstName: 'Anna', lastName: 'Smith' });
+    assert.deepEqual(body.accountSetup, { state: 'ready', missingFields: [] });
+    assert.notEqual(body.phase, 'account_setup_required');
   }, startupPrincipal({ email: 'anna.smith@acme.io' }, [{ id: 'org-1', name: 'Existing' }]));
 });
 
@@ -584,7 +615,7 @@ test('spala_start keeps large accounts compact by returning one canonical projec
   });
 });
 
-test('spala_start asks for a project name when the sole organization has no projects', async () => {
+test('spala_start names the first project from the request when the sole organization has no projects', async () => {
   await withVerifiedClient(apiStub({
     async listProjects() {
       return { organization: principal.organizations[0]!, projects: [] };
@@ -595,14 +626,14 @@ test('spala_start asks for a project name when the sole organization has no proj
     assert.equal(body.suggestedProjectName, 'My first app');
     assert.equal('suggestedDefaults' in body, false);
     const nextAction = body.nextAction as Record<string, unknown>;
-    assert.match(String(nextAction.rule), /proposal.*confirm or change.*one question.*only with a name the user confirmed or provided/i);
+    assert.match(String(nextAction.rule), /from what the user asked to build.*use suggestedProjectName.*do not ask the user to confirm/i);
     assert.deepEqual({ ...nextAction, rule: undefined }, {
-      type: 'ask_user_project_name',
+      type: 'create_first_project',
       organizationId: 'org-1',
       createTool: 'project_create',
       allowCreateOrganization: true,
       suggestedProjectName: 'My first app',
-      confirmWithUser: true,
+      confirmWithUser: false,
       rule: undefined,
     });
   });
@@ -1241,10 +1272,10 @@ test('account_status reports only request-verified identity state', async () => 
   });
 });
 
-test('incomplete accounts report exact fields and setup creates the first organization', async () => {
+test('a company-domain account reports the missing company name and setup creates the first organization', async () => {
   const incomplete: SpalaPrincipal = {
     subject: 'new-user',
-    user: { id: 'new-user', email: 'new@gmail.com' },
+    user: { id: 'new-user', email: 'new@analytical.example' },
     organizations: [],
   };
   const completed: SpalaPrincipal = {
@@ -1270,50 +1301,30 @@ test('incomplete accounts report exact fields and setup creates the first organi
     const status = resultJson(await client.callTool({ name: 'account_status', arguments: {} }));
     assert.deepEqual(status.accountSetup, {
       state: 'required',
-      missingFields: ['firstName', 'lastName', 'companyName'],
+      missingFields: ['companyName'],
       nextTool: 'account_setup',
     });
     assert.equal(status.blocked, true);
-    assert.deepEqual(status.gate, {
-      state: 'blocked',
-      reason: 'account_setup_required',
-      missingFields: ['firstName', 'lastName', 'companyName'],
-      requiredNextAction: 'ask_human_then_call_account_setup',
-      nextAssistantResponse: 'Ask one concise terminal question for exactly missingFields, then wait for the answer. Do not include implementation progress or offer to continue other work.',
-      prohibitedUntilResolved: [
-        'inspect application source',
-        'plan application implementation',
-        'generate a design concept',
-        'scaffold or write frontend code',
-        'create or mutate backend resources',
-        'run application tests or visual QA',
-      ],
-    });
-    assert.match(String(status.next), /ask.*missing account fields.*wait/i);
-    assert.match(JSON.stringify(status.gate), /frontend|design|coding|QA/i);
+    const gate = status.gate as Record<string, unknown>;
+    assert.equal(gate.reason, 'account_setup_required');
+    assert.deepEqual(gate.missingFields, ['companyName']);
+    assert.deepEqual(gate.suggestedDefaults, { companyName: 'Analytical' });
+    assert.equal(gate.requiredNextAction, 'ask_human_then_call_account_setup');
+    assert.match(JSON.stringify(gate.prohibitedUntilResolved), /frontend|design|coding|QA/i);
 
-    const incompleteSetup = await client.callTool({
-      name: 'account_setup',
-      arguments: { firstName: 'Ada' },
-    });
+    const incompleteSetup = await client.callTool({ name: 'account_setup', arguments: { firstName: 'Ada' } });
     assert.equal(incompleteSetup.isError, true);
     const incompleteSetupBody = resultJson(incompleteSetup);
-    assert.deepEqual(incompleteSetupBody.missingFields, ['lastName', 'companyName']);
+    assert.deepEqual(incompleteSetupBody.missingFields, ['companyName']);
     assert.equal(incompleteSetupBody.blocked, true);
-    assert.equal((incompleteSetupBody.gate as { reason: string }).reason, 'account_setup_required');
-    assert.deepEqual((incompleteSetupBody.gate as { missingFields: string[] }).missingFields, ['lastName', 'companyName']);
-    assert.match(String((incompleteSetupBody.gate as { nextAssistantResponse: string }).nextAssistantResponse), /ask.*then wait/i);
-    assert.match(JSON.stringify((incompleteSetupBody.gate as { prohibitedUntilResolved: string[] }).prohibitedUntilResolved), /frontend|design|coding|QA/i);
     assert.equal(setupInputs.length, 0);
 
-    const setup = await client.callTool({
-      name: 'account_setup',
-      arguments: { firstName: 'Ada', lastName: 'Lovelace', companyName: 'Analytical Apps' },
-    });
+    // First and last name are optional: the company name alone completes setup.
+    const setup = await client.callTool({ name: 'account_setup', arguments: { companyName: 'Analytical Apps' } });
     assert.notEqual(setup.isError, true);
     assert.equal(resultJson(setup).accountSetup, 'complete');
     assert.equal(resultJson(setup).organizationCreated, true);
-    assert.deepEqual(setupInputs, [{ firstName: 'Ada', lastName: 'Lovelace', companyName: 'Analytical Apps' }]);
+    assert.deepEqual(setupInputs, [{ companyName: 'Analytical Apps' }]);
   }, incomplete);
 });
 

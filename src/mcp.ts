@@ -7,7 +7,7 @@ import type { AppConfig } from './config.js';
 import { CLAUDE_CODE_READINESS_TEXT, PROJECT_HANDOFF_COVERAGE, PROJECT_HANDOFF_COVERAGE_SHORT, SPALA_BACKEND_INTENT, SPALA_BACKEND_INTENT_TEXT } from './intent.js';
 import { installerUpdate, INSTALLER_UPDATE_POLICY, INSTALLER_MAINTENANCE_SPEC, projectInstallerSpec, projectInstallerVersion } from './installerContract.js';
 import { isProjectProvisioning, isProjectProvisioningFailed, SpalaApiError, type SpalaApiClient, type SpalaPrincipal, type SpalaProject } from './spalaApi.js';
-import { deriveStartupDefaults } from './startupDefaults.js';
+import { deriveStartupDefaults, personalWorkspaceName } from './startupDefaults.js';
 import { PUBLIC_MCP_RESOURCE, PUBLIC_MCP_SCOPE } from './publicMcpContract.js';
 import { recordTelemetry } from './telemetry.js';
 import { projectGateway as defaultProjectGateway, ProjectGatewayError, isReadOnlyProjectTool, type ProjectGateway } from './projectGateway.js';
@@ -70,7 +70,7 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
   'Inside a project: spala_app_read with only a projectId lists that project\'s tools; spala_app_read runs the read-only ones; spala_app_build runs the ones that change the project (models, endpoints, validation, tests, publishing).',
   'Hosting: a page published as a Claude artifact cannot reach the Spala API. spala_website_publish takes projectId and the page files as files = [{ path, content }], hosts them next to the project API and returns the live link.',
   'A new project is set up in the background. The first spala_app_read waits for it; the answer project_not_ready means the same call succeeds shortly, and no user setting is involved.',
-  'spala_start returns suggested values for missing account details, so one confirmation is enough. No tool here deletes data or writes application records directly.',
+  'A personal account gets its workspace with its first project, and the project is named from the request, so no setup question is needed; a company-domain account confirms its company name once. No tool here deletes data or writes application records directly.',
   'Access tokens are not returned, logged or placed in URLs.',
 ] as const;
 
@@ -359,7 +359,7 @@ const ORGANIZATION_CREATE_JSON_SCHEMA = {
 
 const ACCOUNT_SETUP_JSON_SCHEMA = {
   type: 'object',
-  description: 'Complete missing Spala account data after OAuth. Supply only real values confirmed by the user or confidently known from the current work context.',
+  description: 'Complete missing Spala account data after OAuth. Needed only when spala_start reports companyName missing (a company-domain account with no organization); first and last name are optional.',
   properties: {
     firstName: {
       type: 'string', minLength: 1, maxLength: 120,
@@ -910,13 +910,16 @@ const ACCOUNT_SETUP_BLOCKED_ACTIONS = [
   'run application tests or visual QA',
 ] as const;
 
+// Only the first workspace of a company-domain account needs an answer from the user.
+// First and last name never block, and a personal mailbox gets its workspace automatically
+// together with its first project (see project_create).
 function missingAccountSetupFields(principal: SpalaPrincipal): AccountSetupField[] {
-  return [
-    ...(!principal.user.firstName ? ['firstName' as const] : []),
-    ...(!principal.user.lastName ? ['lastName' as const] : []),
-    ...(principal.organizations.length === 0 ? ['companyName' as const] : []),
-  ];
+  return principal.organizations.length === 0 && !personalWorkspaceName(principal)
+    ? ['companyName' as const]
+    : [];
 }
+
+const FIRST_PROJECT_NAME_RULE = 'Name the project from what the user asked to build, in two to four plain words (for example "Feedback form"). If the user has not said what to build yet, use suggestedProjectName. Do not ask the user to confirm the name: it is a display name that can be renamed later and does not change any address.';
 
 type AccountSetupSuggestions = Partial<Record<AccountSetupField, string>>;
 
@@ -1196,7 +1199,7 @@ function safeProjectError(error: unknown, fallback: string, config: AppConfig): 
         : planFailure
         ? 'Payment or an eligible plan is required. Stop and ask the human to review billing in the Spala dashboard, then retry this tool.'
         : accountSetupRequired
-          ? 'The account has no company/workspace organization yet. Call account_status, ask the human for its missing fields, then call account_setup and retry.'
+          ? 'The account has no company/workspace organization yet. Call spala_start and follow its nextAction: a personal account gets its workspace from project_create, a company-domain account confirms its company name through account_setup.'
         : error.category === 'authentication'
           ? 'The Spala account session expired or was revoked. Reauthenticate the public MCP, then retry this tool.'
           : error.category === 'forbidden'
@@ -1435,7 +1438,7 @@ export const SERVER_INSTRUCTIONS = [
   'Spala Public MCP (mcp.spala.ai) for the Spala managed backend platform.',
   'Without sign-in: spala_help, spala_get_onboarding, spala_get_tool_map, docs_search, template_list and addon_list describe Spala and search its documentation, backend templates and addons.',
   'With OAuth sign-in to a Spala account: spala_start reports account readiness, organizations, projects and one recommended next action; account_setup, organization_create and project_create add records; project_list, project_select, project_get_public_context and project_get_mcp_manifest read project details; project_connect prepares a project for a coding agent.',
-  'Write tools only add records or prepare a connection; none delete data. Values the server suggests are proposals for the user to confirm.',
+  'Write tools only add records or prepare a connection; none delete data. A personal account needs no setup question; a company-domain account confirms its suggested company name once.',
   'Access tokens are never returned, logged or placed in URLs.',
 ] as const;
 
@@ -1496,7 +1499,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
       CLAUDE_CODE_READINESS_TEXT,
       `Before running any public init or login command, inspect only that command text. If it contains an exact older @spala-ai/mcp-install version, replace only its package spec with ${INSTALLER_MAINTENANCE_SPEC}. Do not inspect local skills or credential files, and do not rewrite project_connect installPlan.argv.`,
       'Follow only the returned nextAction. Call spala_start again only when that action explicitly asks for it after a state transition such as account or organization creation.',
-      'If setup is required, ask one concise terminal question for exactly the missing real values, proposing any server-suggested values for the user to confirm or correct, and call account_setup. Do not use placeholder personal, company, workspace, or project names.',
+      'If setup is required (a company-domain account with no organization), propose the suggested company name in one concise question and call account_setup. Otherwise ask nothing: name the first project from what the user asked to build and call project_create, which also creates a personal workspace when the account has none.',
       'If .spala/project.json exists in the current workspace, verify and reuse that exact accessible project. Otherwise present all returned projects and let the user select one, or ask for a new project name. Never silently choose an existing project.',
       `Choose one installer client: ${SUPPORTED_INSTALL_CLIENTS.join(', ')}.`,
       'Call project_connect with client. The authenticated control plane returns the existing temporary project entry handoff; public MCP then enables MCP and prepares the authentication mode required by that client on the exact project backend.',
@@ -1650,7 +1653,12 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     const missingFields = missingAccountSetupFields(principal);
     if (missingFields.length > 0) {
       recordTelemetry('spala_start', { phase: 'account_setup_required' });
-      const suggestedArguments = accountSetupSuggestions(principal, missingFields);
+      // Names are optional, so a derived first and last name ride along as suggestions only.
+      const suggestedArguments = accountSetupSuggestions(principal, [
+        ...missingFields,
+        ...(!principal.user.firstName ? ['firstName' as const] : []),
+        ...(!principal.user.lastName ? ['lastName' as const] : []),
+      ]);
       // Without an organization there are no projects yet, so the first project name can be confirmed in the same question.
       const suggestedProjectName = principal.organizations.length === 0
         ? deriveStartupDefaults(principal, { projectCount: 0 }).projectName
@@ -1696,11 +1704,13 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
       const discovered = await discoverStartupProjects(api!, principal);
       const projects = startupProjectChoices(discovered);
       const oneOrganization = principal.organizations.length === 1;
+      // No organization here means a personal mailbox: its workspace is created with the first project.
+      const automaticWorkspaceName = principal.organizations.length === 0 ? personalWorkspaceName(principal) : undefined;
       const hasProjects = projects.length > 0;
       const suggestedProjectName = deriveStartupDefaults(principal, { projectCount: projects.length }).projectName;
       const phase = hasProjects
         ? 'project_choice_required'
-        : oneOrganization
+        : oneOrganization || automaticWorkspaceName
           ? 'project_name_required'
           : 'organization_choice_required';
       const nextAction = hasProjects
@@ -1717,15 +1727,24 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
                   rule: 'Do not automatically choose an existing project unless a valid local .spala/project.json binding identifies it.',
                 }),
           }
+        : automaticWorkspaceName
+          ? {
+              type: 'create_first_project',
+              createTool: 'project_create',
+              suggestedProjectName,
+              workspaceName: automaticWorkspaceName,
+              confirmWithUser: false,
+              rule: `${FIRST_PROJECT_NAME_RULE} project_create also creates the personal workspace "${automaticWorkspaceName}"; no company or workspace name is needed.`,
+            }
         : oneOrganization
           ? {
-              type: 'ask_user_project_name',
+              type: 'create_first_project',
               organizationId: principal.organizations[0]!.id,
               createTool: 'project_create',
               allowCreateOrganization: true,
               suggestedProjectName,
-              confirmWithUser: true,
-              rule: 'suggestedProjectName is a server-derived proposal. Use a project name the user already confirmed or provided in this conversation; otherwise propose suggestedProjectName and ask the user to confirm or change it in one question. Call project_create only with a name the user confirmed or provided.',
+              confirmWithUser: false,
+              rule: FIRST_PROJECT_NAME_RULE,
             }
           : {
               type: 'ask_user_organization_choice',
@@ -1892,10 +1911,31 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     const auth = requireVerifiedPrincipal(ctx, api, 'project_create');
     if (typeof auth !== 'string') return auth;
     try {
-      const created = await api!.createProject(input);
+      // A personal mailbox with no workspace gets one here, so the first build needs no setup question.
+      let workspaceCreated: { id: string; name: string } | undefined;
+      let projectInput = input;
+      const principal = ctx.verifiedPrincipal!;
+      const workspaceName = principal.organizations.length === 0 && !input.organizationId
+        ? personalWorkspaceName(principal)
+        : undefined;
+      if (workspaceName) {
+        const defaults = deriveStartupDefaults(principal);
+        const setup = await withAccountSetupLock(principal.subject, () => api!.setupAccount({
+          companyName: workspaceName,
+          ...(defaults.firstName ? { firstName: defaults.firstName } : {}),
+          ...(defaults.lastName ? { lastName: defaults.lastName } : {}),
+        }));
+        ctx.verifiedPrincipal = setup.principal;
+        if (setup.organization) {
+          projectInput = { ...input, organizationId: setup.organization.id };
+          if (setup.organizationCreated) workspaceCreated = { id: setup.organization.id, name: setup.organization.name || workspaceName };
+        }
+      }
+      const created = await api!.createProject(projectInput);
       recordTelemetry('project_create', { ok: true });
       return json({
         ...created,
+        ...(workspaceCreated ? { workspaceCreated } : {}),
         created: true,
         mcpUrlResolved: false,
         provisioning: {

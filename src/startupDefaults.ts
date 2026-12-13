@@ -91,6 +91,29 @@ function companyFromDomain(domain: string, firstName: string | undefined): strin
   return label.split('-').filter(Boolean).map(capitalize).join(' ');
 }
 
+export const DEFAULT_PERSONAL_WORKSPACE_NAME = 'My workspace';
+
+function isPersonalMailboxDomain(domain: string): boolean {
+  const label = registrableDomainLabel(domain);
+  if (!label) return true;
+  return FREE_MAIL_DOMAIN_LABELS.has(label) || domain.split('.').slice(1).some(part => ACADEMIC_SUFFIXES.has(part));
+}
+
+/**
+ * The workspace a person on a personal mailbox gets without being asked: "<First>'s workspace",
+ * or "My workspace" when no first name is known. An account on a company domain returns
+ * undefined, because there the company name is a real identity the user confirms.
+ */
+export function personalWorkspaceName(principal: SpalaPrincipal): string | undefined {
+  const email = splitEmail(principal.user.email);
+  if (email && !isPersonalMailboxDomain(email.domain)) return undefined;
+  const firstName = principal.user.firstName?.trim()
+    || displayNamePair(principal.user.name)?.[0]
+    || (email ? emailNamePair(email.local)?.[0] : undefined);
+  const name = firstName ? `${firstName}'s workspace` : DEFAULT_PERSONAL_WORKSPACE_NAME;
+  return name.length <= MAX_FIELD_LENGTH ? name : DEFAULT_PERSONAL_WORKSPACE_NAME;
+}
+
 /**
  * Derives proposals for the missing startup values from the verified principal only.
  * A value that cannot be derived confidently is omitted. These are proposals for the
