@@ -336,7 +336,7 @@ test('a definitive platform rejection consumes the authorization code without a 
   }
 });
 
-test('delegated refresh wrappers enforce client, resource, scope, integrity, and expiry', async () => {
+test('delegated refresh wrappers enforce client, resource, scope, and integrity, and outlive the client lifetime', async () => {
   const statePath = mkdtempSync(join(tmpdir(), 'public-oauth-refresh-wrapper-'));
   const originalNow = Date.now;
   const startedAt = originalNow();
@@ -378,13 +378,122 @@ test('delegated refresh wrappers enforce client, resource, scope, integrity, and
       );
     }
 
+    // Past the client lifetime the platform grant stays the authority: the
+    // refresh is still forwarded and re-wrapped with a future expiry.
     Date.now = () => startedAt + 3_601_000;
+    const lapsed = facade.validateRefresh(refreshInput);
+    assert.equal(lapsed.refreshToken, PLATFORM_TOKENS.refreshToken);
+    assert.ok(lapsed.resultExpiresAt > Math.floor(Date.now() / 1_000));
+    const rewrapped = facade.wrapRefreshTokenSet({
+      accessToken: 'next-opaque-platform-access-token',
+      refreshToken: 'next-opaque-platform-refresh-token',
+      expiresIn: 900,
+    }, lapsed);
+    assert.equal(facade.validateRefresh({ ...refreshInput, refresh_token: rewrapped.refreshToken }).refreshToken,
+      'next-opaque-platform-refresh-token');
+  } finally {
+    Date.now = originalNow;
+    rmSync(statePath, { recursive: true, force: true });
+  }
+});
+
+test('a client_id past its registration lifetime can still sign in, refresh, and revoke', async () => {
+  const statePath = mkdtempSync(join(tmpdir(), 'public-oauth-lapsed-client-'));
+  const originalNow = Date.now;
+  const startedAt = originalNow();
+  try {
+    Date.now = () => startedAt;
+    const facade = new PublicOAuthFacade({ ...testConfig(statePath), publicOAuthClientLifetimeSeconds: 3_600 });
+    const grant = createGrant(facade);
+    const redemption = await facade.redeem(grant.redeemInput, async () => PLATFORM_TOKENS);
+    // A token set wrapped by the previous release: its refresh wrapper expired
+    // together with the client registration.
+    const wrapped = facade.wrapTokenSet(redemption.tokenSet, redemption.clientId);
+    redemption.complete();
+
+    Date.now = () => startedAt + 40 * 86_400_000;
+    // Re-authorization with the client_id the client kept (claude.ai, Codex).
+    const ticket = facade.createAuthorizationTicket({
+      client_id: grant.clientId,
+      redirect_uri: REDIRECT_URI,
+      response_type: 'code',
+      resource: RESOURCE,
+      scope: PUBLIC_MCP_SCOPE,
+      state: 'later-state',
+      code_challenge_method: 'S256',
+      code_challenge: createHash('sha256').update(VERIFIER, 'utf8').digest('base64url'),
+    });
+    assert.match(ticket, /^v1\./);
+    const refresh = facade.validateRefresh({
+      grant_type: 'refresh_token',
+      refresh_token: wrapped.refreshToken,
+      client_id: grant.clientId,
+    });
+    assert.equal(refresh.refreshToken, PLATFORM_TOKENS.refreshToken);
+    const next = facade.wrapRefreshTokenSet({ ...PLATFORM_TOKENS, accessToken: 'later-access', refreshToken: 'later-refresh' }, refresh);
+    assert.match(next.refreshToken, /^v1r\./);
+    assert.equal(facade.validateRevocation({ token: next.refreshToken, client_id: grant.clientId }).token, 'later-refresh');
+
+    // The redirect allowlist is still checked on every use.
     assert.throws(
-      () => facade.validateRefresh(refreshInput),
-      (error: unknown) => error instanceof PublicOAuthError && error.error === 'invalid_client',
+      () => facade.createAuthorizationTicket({
+        client_id: grant.clientId,
+        redirect_uri: 'https://attacker.example/callback',
+        response_type: 'code',
+        resource: RESOURCE,
+        scope: PUBLIC_MCP_SCOPE,
+        state: 'x',
+        code_challenge_method: 'S256',
+        code_challenge: createHash('sha256').update(VERIFIER, 'utf8').digest('base64url'),
+      }),
+      (error: unknown) => error instanceof PublicOAuthError && error.reason === 'redirect_uri_not_allowed',
+    );
+    // A forged or tampered client_id is still rejected.
+    assert.throws(
+      () => facade.validateRefresh({ grant_type: 'refresh_token', refresh_token: wrapped.refreshToken, client_id: `${grant.clientId}x` }),
+      (error: unknown) => error instanceof PublicOAuthError && error.error === 'invalid_client' && error.reason === 'client_id_invalid',
     );
   } finally {
     Date.now = originalNow;
+    rmSync(statePath, { recursive: true, force: true });
+  }
+});
+
+test('OAuth failures carry a reason code for each check', () => {
+  const statePath = mkdtempSync(join(tmpdir(), 'public-oauth-reasons-'));
+  try {
+    const facade = new PublicOAuthFacade(testConfig(statePath));
+    const reasonOf = (run: () => unknown) => {
+      try {
+        run();
+      } catch (error) {
+        assert.ok(error instanceof PublicOAuthError);
+        return error.reason;
+      }
+      assert.fail('expected a failure');
+    };
+    assert.equal(reasonOf(() => facade.register({ redirect_uris: ['https://unknown.example/cb'] })), 'redirect_uri_not_allowed');
+    assert.equal(reasonOf(() => facade.register({ redirect_uris: ['not a url'] })), 'redirect_uri_malformed');
+    assert.equal(reasonOf(() => facade.register({})), 'redirect_uri_missing');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({})), 'missing_params');
+    const { clientId } = facade.register({ redirect_uris: [REDIRECT_URI] });
+    const base = {
+      client_id: clientId,
+      redirect_uri: REDIRECT_URI,
+      response_type: 'code',
+      resource: RESOURCE,
+      scope: PUBLIC_MCP_SCOPE,
+      state: 's',
+      code_challenge_method: 'S256',
+      code_challenge: createHash('sha256').update(VERIFIER, 'utf8').digest('base64url'),
+    };
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, client_id: 'v1.garbage.garbage.garbage-garbage-garbage' })), 'client_id_invalid');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, redirect_uri: 'http://localhost:1/other' })), 'redirect_uri_not_registered');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, code_challenge_method: undefined })), 'pkce_missing');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, state: undefined })), 'state_missing');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, scope: 'other' })), 'scope_invalid');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, resource: 'https://other.example' })), 'resource_invalid');
+  } finally {
     rmSync(statePath, { recursive: true, force: true });
   }
 });

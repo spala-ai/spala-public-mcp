@@ -202,6 +202,48 @@ test('a FIFO planted at the event path fails fast and disables telemetry instead
   }
 });
 
+test('aggregateTelemetryLines reports OAuth reasons, hosts and client names and keeps scanner noise out of the funnel', () => {
+  const aggregate = aggregateTelemetryLines([
+    '{"ts":"2026-12-21T00:00:00.000Z","event":"oauth_authorize_redirect","ok":false,"code":"invalid_request","reason":"missing_params"}',
+    '{"ts":"2026-12-21T00:00:01.000Z","event":"oauth_register","ok":false,"code":"invalid_request","reason":"redirect_uri_not_allowed","redirectHost":"https://example.dev"}',
+    '{"ts":"2026-12-21T00:00:02.000Z","event":"oauth_register","ok":true,"redirectHost":"https://claude.ai","clientName":"Claude"}',
+    '{"ts":"2026-12-21T00:00:03.000Z","event":"oauth_token","ok":false,"grant":"refresh_token","code":"invalid_client","reason":"client_id_invalid","clientName":"Codex"}',
+  ]);
+  assert.equal(aggregate.total, 4);
+  assert.equal(aggregate.events['oauth_authorize_redirect'], undefined);
+  assert.equal(aggregate.scannerNoise['oauth_authorize_redirect'], 1);
+  assert.equal(aggregate.events['oauth_register'], 2);
+  assert.equal(aggregate.failureReasons['oauth_register:redirect_uri_not_allowed'], 1);
+  assert.equal(aggregate.failureReasons['oauth_token:client_id_invalid'], 1);
+  assert.equal(aggregate.redirectHosts['oauth_register:failed:https://example.dev'], 1);
+  assert.equal(aggregate.redirectHosts['oauth_register:ok:https://claude.ai'], 1);
+  assert.equal(aggregate.oauthClients['oauth_token:Codex'], 1);
+  assert.deepEqual(aggregate.clients, {});
+});
+
+test('OAuth context fields keep only a scheme and DNS host and a short client name', async () => {
+  const directory = tempStateDir();
+  try {
+    configureTelemetry(directory);
+    recordTelemetry('oauth_register', { ok: false, code: 'invalid_request', reason: 'not-a-reason', redirectHost: 'https://203.0.113.7', clientName: 'me@example.com' });
+    recordTelemetry('oauth_register', { ok: false, code: 'invalid_request', reason: 'redirect_uri_not_allowed', redirectHost: 'https://host.example/path?token=abc', clientName: 'Cool Client 2.0' });
+    recordTelemetry('oauth_register', { ok: true, redirectHost: 'http://127.0.0.1', clientName: 'x'.repeat(100) });
+    await drainTelemetry();
+    const events = eventLines(directory).map(line => {
+      const { ts: _ts, ...rest } = JSON.parse(line) as Record<string, unknown>;
+      return rest;
+    });
+    assert.deepEqual(events, [
+      { event: 'oauth_register', ok: false, code: 'invalid_request', reason: 'other', redirectHost: 'https://ip' },
+      { event: 'oauth_register', ok: false, code: 'invalid_request', reason: 'redirect_uri_not_allowed', redirectHost: 'other', clientName: 'Cool Client 2.0' },
+      { event: 'oauth_register', ok: true, redirectHost: 'http://127.0.0.1', clientName: 'x'.repeat(40) },
+    ]);
+  } finally {
+    configureTelemetry(null);
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
 test('aggregateTelemetryLines counts access_denied, splits token grants, and skips malformed lines', () => {
   const aggregate = aggregateTelemetryLines([
     '{"ts":"2026-07-29T00:00:00.000Z","event":"manifest_fetch"}',

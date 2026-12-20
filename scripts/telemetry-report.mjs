@@ -54,3 +54,7 @@ section('Outcomes', aggregate.outcomes);
 section('spala_start phases', aggregate.phases);
 section('Install clients', aggregate.clients);
 section('Failure codes', aggregate.failureCodes);
+section('Failure reasons', aggregate.failureReasons);
+section('OAuth redirect hosts (scheme+host)', aggregate.redirectHosts);
+section('OAuth client names', aggregate.oauthClients);
+section('Scanner noise (no parameters, excluded from the funnel)', aggregate.scannerNoise);

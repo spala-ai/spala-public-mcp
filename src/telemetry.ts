@@ -1,13 +1,17 @@
 import { constants } from 'node:fs';
 import { chmod, lstat, mkdir, open, readdir, unlink } from 'node:fs/promises';
 import { join } from 'node:path';
+import { OAUTH_FAILURE_REASONS, telemetryClientLabel } from './publicOAuth.js';
 
 type TelemetryFields = Record<string, string | boolean | undefined>;
 
 // Every recordable event has a fixed schema. String fields accept ONLY the
 // listed enum values; anything else collapses to the list's final fallback
-// member. Unknown events and undeclared fields are dropped entirely, so no
-// caller-controlled or user-identifying string can ever reach disk.
+// member. Two constrained free-form types exist for OAuth diagnosis:
+// 'origin' keeps only a scheme and a DNS host (IP addresses other than
+// loopback collapse to "ip"), and 'label' keeps a short client software name
+// from a restricted character set. Unknown events and undeclared fields are
+// dropped entirely, so no token, code, secret, email or path can reach disk.
 const OAUTH_ERROR_CODES = [
   'invalid_request',
   'invalid_client',
@@ -57,18 +61,35 @@ const AUTH_TOOL_NAMES = [
   'other',
 ] as const;
 
-const EVENT_SCHEMAS: Record<string, Record<string, 'boolean' | readonly string[]>> = {
+type FieldType = 'boolean' | 'origin' | 'label' | readonly string[];
+
+const OAUTH_CONTEXT = { reason: OAUTH_FAILURE_REASONS, redirectHost: 'origin', clientName: 'label' } as const;
+
+function sanitizeOrigin(value: string): string | undefined {
+  const match = /^([a-z][a-z0-9+.-]{0,31}):\/\/([a-z0-9.-]{0,253}|\[::1\])$/.exec(value);
+  if (!match) return 'other';
+  const [, scheme, host] = match;
+  if (!host) return `${scheme}://`;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) || host.startsWith('[')) {
+    return host === '127.0.0.1' || host === '[::1]' ? `${scheme}://${host}` : `${scheme}://ip`;
+  }
+  return `${scheme}://${host}`;
+}
+
+
+const EVENT_SCHEMAS: Record<string, Record<string, FieldType>> = {
   manifest_fetch: {},
   mcp_auth_challenge: { invalidToken: 'boolean', source: ['http', 'connect', 'tool', 'other'], tool: AUTH_TOOL_NAMES },
   rate_limited: { surface: ['mcp', 'oauth', 'other'] },
   project_gateway: { ok: 'boolean', action: ['list', 'read', 'write', 'other'] },
-  oauth_register: { ok: 'boolean', code: OAUTH_ERROR_CODES },
-  oauth_authorize_redirect: { ok: 'boolean', code: OAUTH_ERROR_CODES },
-  oauth_approval: { ok: 'boolean', code: OAUTH_ERROR_CODES },
+  oauth_register: { ok: 'boolean', code: OAUTH_ERROR_CODES, ...OAUTH_CONTEXT },
+  oauth_authorize_redirect: { ok: 'boolean', code: OAUTH_ERROR_CODES, ...OAUTH_CONTEXT },
+  oauth_approval: { ok: 'boolean', code: OAUTH_ERROR_CODES, ...OAUTH_CONTEXT },
   oauth_token: {
     ok: 'boolean',
     grant: ['authorization_code', 'refresh_token', 'other'],
     code: OAUTH_ERROR_CODES,
+    ...OAUTH_CONTEXT,
   },
   spala_start: {
     ok: 'boolean',
@@ -238,6 +259,12 @@ export function recordTelemetry(event: string, fields: TelemetryFields = {}): vo
       if (typeof raw === 'boolean') entry[key] = raw;
       continue;
     }
+    if (expected === 'origin' || expected === 'label') {
+      if (typeof raw !== 'string' || raw.length > 512) continue;
+      const value = expected === 'origin' ? sanitizeOrigin(raw) : telemetryClientLabel(raw);
+      if (value) entry[key] = value;
+      continue;
+    }
     entry[key] = typeof raw === 'string' && expected.includes(raw) ? raw : expected[expected.length - 1]!;
   }
 
@@ -271,6 +298,10 @@ export type TelemetryAggregate = {
   clients: Record<string, number>;
   phases: Record<string, number>;
   failureCodes: Record<string, number>;
+  failureReasons: Record<string, number>;
+  redirectHosts: Record<string, number>;
+  oauthClients: Record<string, number>;
+  scannerNoise: Record<string, number>;
   firstTs?: string;
   lastTs?: string;
 };
@@ -281,7 +312,18 @@ function bump(bucket: Record<string, number>, key: string): void {
 
 /** Aggregate NDJSON event lines into funnel counters. Malformed lines are skipped. */
 export function aggregateTelemetryLines(lines: Iterable<string>, since?: string): TelemetryAggregate {
-  const aggregate: TelemetryAggregate = { total: 0, events: {}, outcomes: {}, clients: {}, phases: {}, failureCodes: {} };
+  const aggregate: TelemetryAggregate = {
+    total: 0,
+    events: {},
+    outcomes: {},
+    clients: {},
+    phases: {},
+    failureCodes: {},
+    failureReasons: {},
+    redirectHosts: {},
+    oauthClients: {},
+    scannerNoise: {},
+  };
   for (const line of lines) {
     const trimmed = line.trim();
     if (!trimmed) continue;
@@ -295,6 +337,12 @@ export function aggregateTelemetryLines(lines: Iterable<string>, since?: string)
     const ts = typeof parsed['ts'] === 'string' ? parsed['ts'] : undefined;
     if (!event || (since && ts && ts < since)) continue;
     aggregate.total += 1;
+    // Parameterless requests to the advertised OAuth endpoints are scanners and
+    // directory probes, not people; keep them out of the funnel.
+    if (parsed['reason'] === 'missing_params') {
+      bump(aggregate.scannerNoise, event);
+      continue;
+    }
     bump(aggregate.events, event);
     if (ts) {
       if (!aggregate.firstTs || ts < aggregate.firstTs) aggregate.firstTs = ts;
@@ -310,6 +358,14 @@ export function aggregateTelemetryLines(lines: Iterable<string>, since?: string)
     if (typeof phase === 'string') bump(aggregate.phases, phase);
     const code = parsed['code'];
     if (typeof code === 'string' && parsed['ok'] === false) bump(aggregate.failureCodes, `${event}:${code}`);
+    const reason = parsed['reason'];
+    if (typeof reason === 'string' && parsed['ok'] === false) bump(aggregate.failureReasons, `${event}:${reason}`);
+    const redirectHost = parsed['redirectHost'];
+    if (typeof redirectHost === 'string') {
+      bump(aggregate.redirectHosts, `${event}:${parsed['ok'] === false ? 'failed' : 'ok'}:${redirectHost}`);
+    }
+    const clientName = parsed['clientName'];
+    if (typeof clientName === 'string') bump(aggregate.oauthClients, `${event}:${clientName}`);
   }
   return aggregate;
 }

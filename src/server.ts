@@ -24,8 +24,12 @@ import {
 } from './mcp.js';
 import { createSpalaApiClient, SpalaApiError } from './spalaApi.js';
 import {
+  oauthFailureReason,
   PublicOAuthError,
   PublicOAuthFacade,
+  redirectUriOrigin,
+  telemetryClientLabel,
+  type OAuthFailureReason,
   type PublicOAuthClientTokenSet,
 } from './publicOAuth.js';
 import {
@@ -64,6 +68,7 @@ app.set('trust proxy', 'loopback');
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const mcpRateBuckets = new Map<string, { count: number; resetAt: number }>();
+const mcpGlobalRateBucket = { count: 0, resetAt: 0 };
 const oauthRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function isSafeCorsOrigin(origin: string): boolean {
@@ -602,6 +607,36 @@ function setWwwAuthenticate(res: Response, error?: 'invalid_token'): void {
   );
 }
 
+// Authenticated requests are limited per verified OAuth client, so the many
+// claude.ai users who share Anthropic's egress addresses do not share one
+// bucket. Requests without a valid access token stay limited per IP address,
+// and one global ceiling bounds the whole service.
+function mcpRateLimitKey(req: Request): string {
+  const bearer = bearerCredential(req);
+  if (bearer.kind === 'token') {
+    try {
+      return `client:${publicOAuth.delegatedAccessToken(bearer.token).clientHash}`;
+    } catch {
+      // An invalid or expired token is treated as unauthenticated.
+    }
+  }
+  return `ip:${req.ip || req.socket.remoteAddress || 'unknown'}`;
+}
+
+function mcpRateLimited(res: Response, resetSeconds: number): void {
+  recordTelemetry('rate_limited', { surface: 'mcp' });
+  res.setHeader('Retry-After', String(resetSeconds));
+  res.status(429).json({
+    jsonrpc: '2.0',
+    id: null,
+    error: {
+      code: -32000,
+      message: 'Rate limit exceeded',
+      data: { error: 'rate_limit_exceeded', retryAfterSeconds: resetSeconds },
+    },
+  });
+}
+
 function mcpRateLimit(req: Request, res: Response, next: NextFunction): void {
   if (req.method !== 'POST') {
     next();
@@ -609,7 +644,7 @@ function mcpRateLimit(req: Request, res: Response, next: NextFunction): void {
   }
 
   const now = Date.now();
-  const key = req.ip || req.socket.remoteAddress || 'unknown';
+  const key = mcpRateLimitKey(req);
   let bucket = mcpRateBuckets.get(key);
   if (!bucket || bucket.resetAt <= now) {
     bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
@@ -622,21 +657,21 @@ function mcpRateLimit(req: Request, res: Response, next: NextFunction): void {
   res.setHeader('RateLimit-Reset', String(resetSeconds));
 
   if (bucket.count >= config.mcpRateLimitMax) {
-    recordTelemetry('rate_limited', { surface: 'mcp' });
-    res.setHeader('Retry-After', String(resetSeconds));
-    res.status(429).json({
-      jsonrpc: '2.0',
-      id: null,
-      error: {
-        code: -32000,
-        message: 'Rate limit exceeded',
-        data: { error: 'rate_limit_exceeded', retryAfterSeconds: resetSeconds },
-      },
-    });
+    mcpRateLimited(res, resetSeconds);
+    return;
+  }
+
+  if (mcpGlobalRateBucket.resetAt <= now) {
+    mcpGlobalRateBucket.count = 0;
+    mcpGlobalRateBucket.resetAt = now + RATE_LIMIT_WINDOW_MS;
+  }
+  if (mcpGlobalRateBucket.count >= config.mcpGlobalRateLimitMax) {
+    mcpRateLimited(res, Math.max(1, Math.ceil((mcpGlobalRateBucket.resetAt - now) / 1_000)));
     return;
   }
 
   bucket.count += 1;
+  mcpGlobalRateBucket.count += 1;
   if (mcpRateBuckets.size > 10_000) {
     for (const [bucketKey, candidate] of mcpRateBuckets) {
       if (candidate.resetAt <= now) mcpRateBuckets.delete(bucketKey);
@@ -1094,13 +1129,25 @@ app.get('/oauth/authorize', (req, res) => {
     const ticket = publicOAuth.createAuthorizationTicket(input);
     const target = new URL(dashboardAuthorizationUrl());
     target.searchParams.set('request', ticket);
-    recordTelemetry('oauth_authorize_redirect', { ok: true });
+    recordTelemetry('oauth_authorize_redirect', {
+      ok: true,
+      redirectHost: redirectUriOrigin(input['redirect_uri']),
+      clientName: publicOAuth.clientLabel(input['client_id']),
+    });
     res.setHeader('Cache-Control', 'no-store');
     res.redirect(302, target.toString());
   } catch (error) {
+    // Scanners request the advertised endpoint with no parameters at all; give
+    // them their own reason so the funnel shows real sign-in attempts.
+    const reason: OAuthFailureReason = Object.keys(input).length === 0 || input['client_id'] === undefined
+      ? 'missing_params'
+      : oauthFailureReason(error);
     recordTelemetry('oauth_authorize_redirect', {
       ok: false,
       code: error instanceof PublicOAuthError ? error.error : 'other',
+      reason,
+      redirectHost: redirectUriOrigin(input['redirect_uri']),
+      clientName: publicOAuth.clientLabel(input['client_id']),
     });
     const redirect = publicOAuth.authorizationErrorRedirect(input, error);
     if (redirect) {
@@ -1112,28 +1159,42 @@ app.get('/oauth/authorize', (req, res) => {
   }
 });
 
+function registrationTelemetry(input: Record<string, unknown>): { redirectHost?: string; clientName?: string } {
+  const uris = input['redirect_uris'];
+  const first = Array.isArray(uris) ? uris[0] : undefined;
+  return {
+    redirectHost: redirectUriOrigin(first),
+    clientName: telemetryClientLabel(input['client_name']),
+  };
+}
+
 app.post('/oauth/register', (req, res) => {
+  const input = oauthInput(req.body);
   try {
-    const registration = publicOAuth.register(oauthInput(req.body));
-    recordTelemetry('oauth_register', { ok: true });
+    const registration = publicOAuth.register(input);
+    recordTelemetry('oauth_register', { ok: true, ...registrationTelemetry(input) });
     res.setHeader('Cache-Control', 'no-store');
     res.status(201).json({
       client_id: registration.clientId,
       client_id_issued_at: Math.floor(Date.now() / 1_000),
-      client_id_expires_at: registration.expiresAt,
+      // Registrations do not expire (RFC 7591: 0 means no expiry).
       ...(registration.clientSecret
         ? {
             client_secret: registration.clientSecret,
-            client_secret_expires_at: registration.expiresAt,
+            client_secret_expires_at: 0,
           }
         : {}),
       redirect_uris: registration.redirectUris,
       token_endpoint_auth_method: registration.tokenEndpointAuthMethod,
     });
   } catch (error) {
+    const reason = oauthFailureReason(error);
     recordTelemetry('oauth_register', {
       ok: false,
       code: error instanceof PublicOAuthError ? error.error : 'other',
+      reason: Object.keys(input).length === 0 ? 'missing_params' : reason,
+      ...registrationTelemetry(input),
+      ...(reason === 'redirect_uri_not_allowed' ? { redirectHost: redirectUriOrigin(publicOAuth.firstRejectedRedirectUri(input['redirect_uris'])) } : {}),
     });
     publicOAuthError(res, error);
   }
@@ -1169,6 +1230,9 @@ app.post('/oauth/dashboard/approve', async (req, res) => {
       : typeof upstream?.category === 'string' ? upstream.category : undefined;
     recordTelemetry('oauth_approval', {
       ok: false,
+      reason: error instanceof PublicOAuthError
+        ? error.reason
+        : isTemporaryOAuthUpstreamError(error) ? 'upstream_unavailable' : 'upstream_rejected',
       // The upstream cause (notably access_denied from the platform allow_access
       // gate) is the meaningful failure code; the client-facing mapping hides it.
       code: upstreamCause ?? (error instanceof PublicOAuthError
@@ -1212,7 +1276,11 @@ app.post('/oauth/token', async (req, res) => {
       );
       const tokens = publicOAuth.wrapTokenSet(redemption.tokenSet, redemption.clientId, redemption.resource);
       redemption.complete();
-      recordTelemetry('oauth_token', { ok: true, grant: 'authorization_code' });
+      recordTelemetry('oauth_token', {
+        ok: true,
+        grant: 'authorization_code',
+        clientName: publicOAuth.clientLabel(input['client_id']),
+      });
       sendToken(tokens, redemption.resource);
       return;
     }
@@ -1222,7 +1290,11 @@ app.post('/oauth/token', async (req, res) => {
       refreshToken: refresh.refreshToken,
       clientHash: refresh.clientHash,
     });
-    recordTelemetry('oauth_token', { ok: true, grant: 'refresh_token' });
+    recordTelemetry('oauth_token', {
+      ok: true,
+      grant: 'refresh_token',
+      clientName: publicOAuth.clientLabel(input['client_id']),
+    });
     sendToken(publicOAuth.wrapRefreshTokenSet(tokens, refresh), refresh.resource);
   } catch (error) {
     recordTelemetry('oauth_token', {
@@ -1231,6 +1303,10 @@ app.post('/oauth/token', async (req, res) => {
       code: error instanceof PublicOAuthError
         ? error.error
         : isTemporaryOAuthUpstreamError(error) ? 'temporarily_unavailable' : 'invalid_grant',
+      reason: error instanceof PublicOAuthError
+        ? error.reason
+        : isTemporaryOAuthUpstreamError(error) ? 'upstream_unavailable' : 'upstream_rejected',
+      clientName: publicOAuth.clientLabel(input['client_id']),
     });
     publicOAuthError(
       res,

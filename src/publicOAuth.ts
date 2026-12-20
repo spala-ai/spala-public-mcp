@@ -21,6 +21,7 @@ type ClientRegistration = {
   kind: 'client';
   clientId: string;
   redirectUris: string[];
+  clientName?: string;
   tokenEndpointAuthMethod?: 'none' | 'client_secret_post';
   clientSecretHash?: string;
   expiresAt: number;
@@ -151,11 +152,54 @@ const NATIVE_REDIRECT_URIS = new Set([
 
 export { PUBLIC_MCP_RESOURCE, PUBLIC_MCP_SCOPE };
 
+// Short, non-secret reason codes for OAuth failures. They are recorded in
+// telemetry so a failed sign-in can be explained without logging the request.
+export const OAUTH_FAILURE_REASONS = [
+  'missing_params',
+  'client_id_invalid',
+  'client_auth_failed',
+  'client_metadata_invalid',
+  'redirect_uri_missing',
+  'redirect_uri_malformed',
+  'redirect_uri_not_allowed',
+  'redirect_uri_not_registered',
+  'response_type_unsupported',
+  'resource_invalid',
+  'scope_invalid',
+  'pkce_missing',
+  'pkce_invalid',
+  'state_missing',
+  'grant_type_unsupported',
+  'code_invalid',
+  'code_expired',
+  'code_used',
+  'code_in_progress',
+  'code_mismatch',
+  'refresh_token_invalid',
+  'refresh_binding_mismatch',
+  'approval_invalid',
+  'upstream_rejected',
+  'upstream_unavailable',
+  'state_unavailable',
+  'other',
+] as const;
+
+export type OAuthFailureReason = typeof OAUTH_FAILURE_REASONS[number];
+
 export class PublicOAuthError extends Error {
-  constructor(readonly error: string, message: string, readonly status = 400) {
+  constructor(
+    readonly error: string,
+    message: string,
+    readonly status = 400,
+    readonly reason: OAuthFailureReason = 'other',
+  ) {
     super(message);
     this.name = 'PublicOAuthError';
   }
+}
+
+export function oauthFailureReason(error: unknown): OAuthFailureReason {
+  return error instanceof PublicOAuthError ? error.reason : 'other';
 }
 
 function nowSeconds(): number {
@@ -263,11 +307,25 @@ function randomId(): string {
   return randomBytes(24).toString('base64url');
 }
 
-function requiredString(value: unknown, field: string, maximum: number): string {
+function requiredString(
+  value: unknown,
+  field: string,
+  maximum: number,
+  reason: OAuthFailureReason = 'other',
+): string {
   if (typeof value !== 'string' || !value || value.length > maximum || /[\0\r\n]/.test(value)) {
-    throw new PublicOAuthError('invalid_request', `Invalid ${field}.`);
+    throw new PublicOAuthError('invalid_request', `Invalid ${field}.`, 400, reason);
   }
   return value;
+}
+
+function redirectUriInput(value: unknown): string {
+  return requiredString(
+    value,
+    'redirect_uri',
+    2_048,
+    value === undefined || value === '' ? 'redirect_uri_missing' : 'redirect_uri_malformed',
+  );
 }
 
 function validateRedirectUri(value: string, config: AppConfig): string {
@@ -275,7 +333,7 @@ function validateRedirectUri(value: string, config: AppConfig): string {
   try {
     url = new URL(value);
   } catch {
-    throw new PublicOAuthError('invalid_request', 'Invalid redirect_uri.');
+    throw new PublicOAuthError('invalid_request', 'Invalid redirect_uri.', 400, 'redirect_uri_malformed');
   }
   const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
   const localHttp = url.protocol === 'http:' && ['localhost', '127.0.0.1', '::1'].includes(hostname);
@@ -292,9 +350,65 @@ function validateRedirectUri(value: string, config: AppConfig): string {
     || url.hash
     || url.search
   ) {
-    throw new PublicOAuthError('invalid_request', 'Invalid redirect_uri.');
+    throw new PublicOAuthError('invalid_request', 'Invalid redirect_uri.', 400, 'redirect_uri_not_allowed');
   }
   return url.toString();
+}
+
+/**
+ * Scheme and host of a redirect URI, for telemetry only. Path, query, port and
+ * credentials are dropped so no per-user value can be recorded.
+ */
+export function redirectUriOrigin(value: unknown): string | undefined {
+  if (typeof value !== 'string' || !value || value.length > 2_048) return undefined;
+  try {
+    const url = new URL(value);
+    const host = url.hostname.toLowerCase();
+    if (!host) return `${url.protocol}//`;
+    return `${url.protocol}//${host}`;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Read a client registration. Registrations are authenticated ciphertexts that
+ * carry no authority of their own (every grant needs the user's approval, and
+ * redirect URIs are checked against the current allowlist on every use), so
+ * their expiry is not enforced: clients such as claude.ai and Codex keep the
+ * client_id they registered and never re-register when it lapses, which used to
+ * sign people out 30 days after they connected.
+ */
+function readClientRegistration(config: AppConfig, clientId: unknown): ClientRegistration {
+  const value = requiredString(clientId, 'client_id', 16_384, 'missing_params');
+  let registration: EncryptedPayload;
+  try {
+    registration = decrypt(config, value, true);
+  } catch {
+    throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401, 'client_id_invalid');
+  }
+  if (registration.kind !== 'client' || !Array.isArray(registration.redirectUris)) {
+    throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401, 'client_id_invalid');
+  }
+  return registration;
+}
+
+/**
+ * A deterministic expiry that is always in the future: the anchor plus whole
+ * lifetimes. Equal inputs give equal results, so retried refreshes produce the
+ * same wrapped token and the same replay-cache key.
+ */
+function rollingExpiresAt(anchor: number, lifetime: number, notBefore: number): number {
+  if (anchor > notBefore) return anchor;
+  return anchor + (Math.floor((notBefore - anchor) / lifetime) + 1) * lifetime;
+}
+
+/** A short, charset-restricted client name for telemetry; never an identifier. */
+export function telemetryClientLabel(value: unknown): string | undefined {
+  // Anything that looks like an address is dropped, never partially kept.
+  if (typeof value !== 'string' || value.length > 512 || /[@:/]/.test(value)) return undefined;
+  const label = value.replace(/[^A-Za-z0-9 ._()-]/g, '').replace(/\s+/g, ' ').trim().slice(0, 40).trim();
+  return label || undefined;
 }
 
 function sha256Base64Url(value: string): string {
@@ -323,13 +437,15 @@ function equal(value: string, expected: string): boolean {
 }
 
 function stateUnavailable(): PublicOAuthError {
-  return new PublicOAuthError('server_error', 'The OAuth service is temporarily unavailable.', 503);
+  return new PublicOAuthError('server_error', 'The OAuth service is temporarily unavailable.', 503, 'state_unavailable');
 }
 
 function authorizationCodeUsed(): PublicOAuthError {
   return new PublicOAuthError(
     'invalid_grant',
     'The authorization code has already been used. Revoke the existing grant and reauthorize.',
+    400,
+    'code_used',
   );
 }
 
@@ -338,6 +454,7 @@ function authorizationCodeInProgress(): PublicOAuthError {
     'temporarily_unavailable',
     'The authorization code is already being redeemed. Retry after the current exchange finishes.',
     503,
+    'code_in_progress',
   );
 }
 
@@ -382,7 +499,7 @@ class DurableReplayStore {
       || marker.grantExpiresAt <= marker.approvedAt
       || !equal(marker.approvalProofHash, expectedProofHash)
     ) {
-      throw new PublicOAuthError('invalid_request', 'The authorization request has already been used.');
+      throw new PublicOAuthError('invalid_request', 'The authorization request has already been used.', 400, 'approval_invalid');
     }
     return { approvedAt: marker.approvedAt, grantExpiresAt: marker.grantExpiresAt };
   }
@@ -424,7 +541,7 @@ class DurableReplayStore {
       const now = nowSeconds();
       if (!leaf) {
         if (!allowInitialClaim || expiresAt <= now) {
-          throw new PublicOAuthError('invalid_grant', 'The authorization code has expired.');
+          throw new PublicOAuthError('invalid_grant', 'The authorization code has expired.', 400, 'code_expired');
         }
         const marker = this.redemptionMarker('code', expiresAt, redemptionHash, 'owner', {
           ownerHash,
@@ -443,7 +560,7 @@ class DurableReplayStore {
         throw authorizationCodeInProgress();
       }
       if (expiresAt <= now) {
-        throw new PublicOAuthError('invalid_grant', 'The authorization code has expired.');
+        throw new PublicOAuthError('invalid_grant', 'The authorization code has expired.', 400, 'code_expired');
       }
 
       const marker = this.redemptionMarker('code-state', expiresAt, redemptionHash, 'owner', {
@@ -838,7 +955,7 @@ export class PublicOAuthFacade {
 
   private requireAllowedResource(value: unknown, error = 'invalid_target'): string {
     if (!this.isAllowedResource(value)) {
-      throw new PublicOAuthError(error, 'The OAuth resource is invalid.');
+      throw new PublicOAuthError(error, 'The OAuth resource is invalid.', 400, 'resource_invalid');
     }
     return value;
   }
@@ -853,19 +970,26 @@ export class PublicOAuthFacade {
     const record = input && typeof input === 'object' && !Array.isArray(input) ? input as Record<string, unknown> : undefined;
     const values = record?.['redirect_uris'];
     if (!Array.isArray(values) || values.length < 1 || values.length > 16) {
-      throw new PublicOAuthError('invalid_client_metadata', 'Provide between one and sixteen redirect_uris.');
+      throw new PublicOAuthError(
+        'invalid_client_metadata',
+        'Provide between one and sixteen redirect_uris.',
+        400,
+        values === undefined ? 'redirect_uri_missing' : 'client_metadata_invalid',
+      );
     }
-    const redirectUris = [...new Set(values.map(value => validateRedirectUri(requiredString(value, 'redirect_uri', 2_048), this.config)))];
+    const redirectUris = [...new Set(values.map(value => validateRedirectUri(redirectUriInput(value), this.config)))];
     const tokenEndpointAuthMethod = record?.['token_endpoint_auth_method'] ?? 'none';
     if (tokenEndpointAuthMethod !== 'none' && tokenEndpointAuthMethod !== 'client_secret_post') {
-      throw new PublicOAuthError('invalid_client_metadata', 'Unsupported token_endpoint_auth_method.');
+      throw new PublicOAuthError('invalid_client_metadata', 'Unsupported token_endpoint_auth_method.', 400, 'client_metadata_invalid');
     }
     const expiresAt = nowSeconds() + this.config.publicOAuthClientLifetimeSeconds;
     const clientSecret = tokenEndpointAuthMethod === 'client_secret_post' ? randomId() : undefined;
+    const clientName = telemetryClientLabel(record?.['client_name']);
     const clientId = encrypt(this.config, {
       kind: 'client',
       clientId: randomId(),
       redirectUris,
+      ...(clientName ? { clientName } : {}),
       tokenEndpointAuthMethod,
       ...(clientSecret ? { clientSecretHash: sha256Base64Url(clientSecret) } : {}),
       expiresAt,
@@ -877,56 +1001,73 @@ export class PublicOAuthFacade {
     clientId: string;
     registration: ClientRegistration;
   } {
-    const clientId = requiredString(input['client_id'], 'client_id', 16_384);
-    let registration: EncryptedPayload;
+    let clientId: string;
     try {
-      registration = decrypt(this.config, clientId);
+      clientId = requiredString(input['client_id'], 'client_id', 16_384);
     } catch {
-      throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
+      throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401, 'missing_params');
     }
-    if (registration.kind !== 'client') {
-      throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
-    }
+    const registration = readClientRegistration(this.config, clientId);
     const method = registration.tokenEndpointAuthMethod ?? 'none';
     if (method === 'client_secret_post') {
       let clientSecret: string;
       try {
         clientSecret = requiredString(input['client_secret'], 'client_secret', 512);
       } catch {
-        throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
+        throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401, 'client_auth_failed');
       }
       if (
         typeof registration.clientSecretHash !== 'string'
         || !equal(sha256Base64Url(clientSecret), registration.clientSecretHash)
       ) {
-        throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
+        throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401, 'client_auth_failed');
       }
     }
     return { clientId, registration };
   }
 
-  createAuthorizationTicket(input: Record<string, unknown>): string {
-    const clientId = requiredString(input['client_id'], 'client_id', 16_384);
-    let registration: EncryptedPayload;
+  /** The first redirect URI the allowlist rejects, for telemetry. */
+  firstRejectedRedirectUri(values: unknown): unknown {
+    if (!Array.isArray(values)) return undefined;
+    return values.find(value => {
+      try {
+        validateRedirectUri(redirectUriInput(value), this.config);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+  }
+
+  /** The client name a registration recorded, sanitized for telemetry. */
+  clientLabel(clientId: unknown): string | undefined {
     try {
-      registration = decrypt(this.config, clientId);
+      return readClientRegistration(this.config, clientId).clientName;
     } catch {
-      throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
+      return undefined;
     }
-    if (registration.kind !== 'client') throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
-    const redirectUri = validateRedirectUri(requiredString(input['redirect_uri'], 'redirect_uri', 2_048), this.config);
+  }
+
+  createAuthorizationTicket(input: Record<string, unknown>): string {
+    const clientId = requiredString(input['client_id'], 'client_id', 16_384, 'missing_params');
+    const registration = readClientRegistration(this.config, clientId);
+    const redirectUri = validateRedirectUri(redirectUriInput(input['redirect_uri']), this.config);
     if (!registration.redirectUris.includes(redirectUri)) {
-      throw new PublicOAuthError('invalid_request', 'The redirect_uri is not registered for this client.');
+      throw new PublicOAuthError('invalid_request', 'The redirect_uri is not registered for this client.', 400, 'redirect_uri_not_registered');
     }
-    if (input['response_type'] !== 'code') throw new PublicOAuthError('unsupported_response_type', 'Only authorization code flow is supported.');
+    if (input['response_type'] !== 'code') {
+      throw new PublicOAuthError('unsupported_response_type', 'Only authorization code flow is supported.', 400, 'response_type_unsupported');
+    }
     const resource = this.requireAllowedResource(input['resource']);
     if (input['scope'] !== PUBLIC_MCP_SCOPE) {
-      throw new PublicOAuthError('invalid_scope', `The OAuth scope must be ${PUBLIC_MCP_SCOPE}.`);
+      throw new PublicOAuthError('invalid_scope', `The OAuth scope must be ${PUBLIC_MCP_SCOPE}.`, 400, 'scope_invalid');
     }
-    if (input['code_challenge_method'] !== 'S256') throw new PublicOAuthError('invalid_request', 'PKCE S256 is required.');
-    const codeChallenge = requiredString(input['code_challenge'], 'code_challenge', 128);
-    if (!/^[A-Za-z0-9._~-]{43,128}$/.test(codeChallenge)) throw new PublicOAuthError('invalid_request', 'Invalid code_challenge.');
-    const state = requiredString(input['state'], 'state', 2_048);
+    if (input['code_challenge_method'] !== 'S256') throw new PublicOAuthError('invalid_request', 'PKCE S256 is required.', 400, 'pkce_missing');
+    const codeChallenge = requiredString(input['code_challenge'], 'code_challenge', 128, 'pkce_missing');
+    if (!/^[A-Za-z0-9._~-]{43,128}$/.test(codeChallenge)) {
+      throw new PublicOAuthError('invalid_request', 'Invalid code_challenge.', 400, 'pkce_invalid');
+    }
+    const state = requiredString(input['state'], 'state', 2_048, 'state_missing');
     return encrypt(this.config, {
       kind: 'ticket',
       ticketId: randomId(),
@@ -943,10 +1084,8 @@ export class PublicOAuthFacade {
   authorizationErrorRedirect(input: Record<string, unknown>, error: unknown): string | undefined {
     let redirectUri: string;
     try {
-      const clientId = requiredString(input['client_id'], 'client_id', 16_384);
-      const registration = decrypt(this.config, clientId);
-      if (registration.kind !== 'client') return undefined;
-      redirectUri = validateRedirectUri(requiredString(input['redirect_uri'], 'redirect_uri', 2_048), this.config);
+      const registration = readClientRegistration(this.config, input['client_id']);
+      redirectUri = validateRedirectUri(redirectUriInput(input['redirect_uri']), this.config);
       if (!registration.redirectUris.includes(redirectUri)) return undefined;
     } catch {
       return undefined;
@@ -965,10 +1104,17 @@ export class PublicOAuthFacade {
   }
 
   prepareApproval(ticketValue: string, approvalProofValue: string): PreparedApproval {
-    const ticket = decrypt(this.config, ticketValue, true);
-    if (ticket.kind !== 'ticket') throw new PublicOAuthError('invalid_request', 'The authorization request is invalid.');
-    const approvalProof = requiredString(approvalProofValue, 'approval proof', 16_384);
-    if (/\s/.test(approvalProof)) throw new PublicOAuthError('invalid_request', 'Invalid approval proof.');
+    let ticket: EncryptedPayload;
+    try {
+      ticket = decrypt(this.config, ticketValue, true);
+    } catch {
+      throw new PublicOAuthError('invalid_request', 'The authorization request is invalid.', 400, 'approval_invalid');
+    }
+    if (ticket.kind !== 'ticket') {
+      throw new PublicOAuthError('invalid_request', 'The authorization request is invalid.', 400, 'approval_invalid');
+    }
+    const approvalProof = requiredString(approvalProofValue, 'approval proof', 16_384, 'approval_invalid');
+    if (/\s/.test(approvalProof)) throw new PublicOAuthError('invalid_request', 'Invalid approval proof.', 400, 'approval_invalid');
     const proofHash = requestFingerprint(this.config, 'approval-proof-v1', [ticketValue, approvalProof]);
     const existing = this.replayStore.approval(
       ticket.ticketId,
@@ -976,7 +1122,7 @@ export class PublicOAuthFacade {
       proofHash,
     );
     if (!existing && ticket.expiresAt <= nowSeconds()) {
-      throw new PublicOAuthError('invalid_request', 'The OAuth request has expired.');
+      throw new PublicOAuthError('invalid_request', 'The OAuth request has expired.', 400, 'approval_invalid');
     }
     return {
       ticket,
@@ -999,7 +1145,7 @@ export class PublicOAuthFacade {
       || platformGrantExpiresIn < 1
       || platformGrantExpiresIn > 86_400
     ) {
-      throw new PublicOAuthError('invalid_request', 'Invalid platform grant code.');
+      throw new PublicOAuthError('invalid_request', 'Invalid platform grant code.', 400, 'upstream_rejected');
     }
     const markerExpiresAt = approvalReplayExpiresAt(ticket.expiresAt);
     const { approvedAt, grantExpiresAt } = this.replayStore.claimApproval(
@@ -1037,15 +1183,22 @@ export class PublicOAuthFacade {
     resource: string;
     complete: () => void;
   }> {
-    if (input['grant_type'] !== 'authorization_code') throw new PublicOAuthError('unsupported_grant_type', 'Only authorization_code is supported.');
-    const codeValue = requiredString(input['code'], 'code', 16_384);
-    const code = decrypt(this.config, codeValue, true);
-    if (code.kind !== 'code') throw new PublicOAuthError('invalid_grant', 'The authorization code is invalid.');
+    if (input['grant_type'] !== 'authorization_code') {
+      throw new PublicOAuthError('unsupported_grant_type', 'Only authorization_code is supported.', 400, 'grant_type_unsupported');
+    }
+    const codeValue = requiredString(input['code'], 'code', 16_384, 'code_invalid');
+    let code: EncryptedPayload;
+    try {
+      code = decrypt(this.config, codeValue, true);
+    } catch {
+      throw new PublicOAuthError('invalid_request', 'The OAuth request is invalid.', 400, 'code_invalid');
+    }
+    if (code.kind !== 'code') throw new PublicOAuthError('invalid_grant', 'The authorization code is invalid.', 400, 'code_invalid');
     const { clientId } = this.authenticateTokenClient(input);
     const redirectUri = input['redirect_uri'] === undefined
       ? code.redirectUri
-      : validateRedirectUri(requiredString(input['redirect_uri'], 'redirect_uri', 2_048), this.config);
-    const verifier = requiredString(input['code_verifier'], 'code_verifier', 128);
+      : validateRedirectUri(redirectUriInput(input['redirect_uri']), this.config);
+    const verifier = requiredString(input['code_verifier'], 'code_verifier', 128, 'pkce_missing');
     const requestedResource = input['resource'];
     if (
       !/^[A-Za-z0-9._~-]{43,128}$/.test(verifier)
@@ -1054,7 +1207,7 @@ export class PublicOAuthFacade {
       || redirectUri !== code.redirectUri
       || !equal(sha256Base64Url(verifier), code.codeChallenge)
     ) {
-      throw new PublicOAuthError('invalid_grant', 'The authorization code cannot be redeemed.');
+      throw new PublicOAuthError('invalid_grant', 'The authorization code cannot be redeemed.', 400, 'code_mismatch');
     }
     const bindingHash = publicMcpClientHash(code.clientId);
     const redemptionHash = requestFingerprint(this.config, 'authorization-code-redemption', [
@@ -1070,10 +1223,10 @@ export class PublicOAuthFacade {
       || redemptionExpiresAt < code.expiresAt
       || redemptionExpiresAt > code.expiresAt + 86_400
     ) {
-      throw new PublicOAuthError('invalid_grant', 'The authorization code is invalid.');
+      throw new PublicOAuthError('invalid_grant', 'The authorization code is invalid.', 400, 'code_invalid');
     }
     if (redemptionExpiresAt <= nowSeconds()) {
-      throw new PublicOAuthError('invalid_grant', 'The authorization code has expired.');
+      throw new PublicOAuthError('invalid_grant', 'The authorization code has expired.', 400, 'code_expired');
     }
     const ownerHash = this.replayStore.claimRedemption(
       code.codeId,
@@ -1132,20 +1285,25 @@ export class PublicOAuthFacade {
     resultExpiresAt: number;
     resource: string;
   } {
-    if (input['grant_type'] !== 'refresh_token') throw new PublicOAuthError('unsupported_grant_type', 'Unsupported OAuth grant type.');
-    const refreshToken = requiredString(input['refresh_token'], 'refresh_token', 16_384);
-    if (/\s/.test(refreshToken)) throw new PublicOAuthError('invalid_grant', 'The refresh token is invalid.');
+    if (input['grant_type'] !== 'refresh_token') {
+      throw new PublicOAuthError('unsupported_grant_type', 'Unsupported OAuth grant type.', 400, 'grant_type_unsupported');
+    }
+    const refreshToken = requiredString(input['refresh_token'], 'refresh_token', 16_384, 'refresh_token_invalid');
+    if (/\s/.test(refreshToken)) throw new PublicOAuthError('invalid_grant', 'The refresh token is invalid.', 400, 'refresh_token_invalid');
     const { clientId } = this.authenticateTokenClient(input);
     if (input['scope'] !== undefined && input['scope'] !== PUBLIC_MCP_SCOPE) {
-      throw new PublicOAuthError('invalid_scope', `The OAuth scope must be ${PUBLIC_MCP_SCOPE}.`);
+      throw new PublicOAuthError('invalid_scope', `The OAuth scope must be ${PUBLIC_MCP_SCOPE}.`, 400, 'scope_invalid');
     }
     const clientHash = publicMcpClientHash(clientId);
-    const delegated = this.readDelegatedRefreshToken(refreshToken, false);
+    // The platform grant behind the wrapper is the authority on refresh-token
+    // lifetime, rotation and revocation. Wrappers issued before this change
+    // expired with their client registration, so their local expiry is ignored.
+    const delegated = this.readDelegatedRefreshToken(refreshToken, true);
     if (
       !equal(delegated.clientHash, clientHash)
       || (input['resource'] !== undefined && input['resource'] !== delegated.resource)
     ) {
-      throw new PublicOAuthError('invalid_grant', 'The refresh token cannot be redeemed.');
+      throw new PublicOAuthError('invalid_grant', 'The refresh token cannot be redeemed.', 400, 'refresh_binding_mismatch');
     }
     return {
       refreshToken: delegated.platformRefreshToken,
@@ -1157,7 +1315,11 @@ export class PublicOAuthFacade {
         delegated.resource,
         PUBLIC_MCP_SCOPE,
       ]),
-      resultExpiresAt: delegated.expiresAt,
+      resultExpiresAt: rollingExpiresAt(
+        delegated.expiresAt,
+        this.config.publicOAuthClientLifetimeSeconds,
+        nowSeconds() + REFRESH_RESULT_CACHE_SECONDS,
+      ),
       resource: delegated.resource,
     };
   }
@@ -1166,7 +1328,7 @@ export class PublicOAuthFacade {
     tokenSet: PublicOAuthTokenSet,
     refresh: ReturnType<PublicOAuthFacade['validateRefresh']>,
   ): PublicOAuthClientTokenSet {
-    const wrapped = this.wrapTokenSet(tokenSet, refresh.clientId, refresh.resource);
+    const wrapped = this.wrapTokenSet(tokenSet, refresh.clientId, refresh.resource, refresh.resultExpiresAt);
     const cacheExpiresAt = Math.min(
       refresh.resultExpiresAt,
       nowSeconds() + REFRESH_RESULT_CACHE_SECONDS,
@@ -1218,9 +1380,8 @@ export class PublicOAuthFacade {
   } {
     let token: string | undefined = requiredString(input['token'], 'token', 16_384);
     if (/\s/.test(token)) throw new PublicOAuthError('invalid_request', 'Invalid token.');
-    const clientId = requiredString(input['client_id'], 'client_id', 16_384);
-    const registration = decrypt(this.config, clientId);
-    if (registration.kind !== 'client') throw new PublicOAuthError('invalid_client', 'The OAuth client is invalid.', 401);
+    const clientId = requiredString(input['client_id'], 'client_id', 16_384, 'missing_params');
+    readClientRegistration(this.config, clientId);
     const hint = input['token_type_hint'];
     if (hint !== undefined && hint !== 'access_token' && hint !== 'refresh_token') {
       throw new PublicOAuthError('unsupported_token_type', 'Unsupported token_type_hint.');
@@ -1252,10 +1413,15 @@ export class PublicOAuthFacade {
     tokenSet: PublicOAuthTokenSet,
     clientIdValue: string,
     resourceValue: string = PUBLIC_MCP_RESOURCE,
+    refreshAnchor?: number,
   ): PublicOAuthClientTokenSet {
     const clientId = requiredString(clientIdValue, 'client_id', 16_384);
-    const registration = decrypt(this.config, clientId);
-    if (registration.kind !== 'client') throw new PublicOAuthError('invalid_grant', 'The OAuth client is invalid.');
+    let registration: ClientRegistration;
+    try {
+      registration = readClientRegistration(this.config, clientId);
+    } catch {
+      throw new PublicOAuthError('invalid_grant', 'The OAuth client is invalid.', 400, 'client_id_invalid');
+    }
     const resource = this.requireAllowedResource(resourceValue, 'invalid_grant');
     const platformAccessToken = requiredString(tokenSet.accessToken, 'platform access token', 8_192);
     const refreshToken = requiredString(tokenSet.refreshToken, 'refresh token', 16_384);
@@ -1289,7 +1455,13 @@ export class PublicOAuthFacade {
         clientHash: publicMcpClientHash(clientId),
         resource,
         scope: PUBLIC_MCP_SCOPE,
-        expiresAt: registration.expiresAt,
+        // Deterministic for equal inputs (so concurrent retries agree) and
+        // always in the future, independent of the registration's expiry.
+        expiresAt: rollingExpiresAt(
+          refreshAnchor ?? registration.expiresAt,
+          this.config.publicOAuthClientLifetimeSeconds,
+          currentTime,
+        ),
       }, 'delegated-refresh', 'v1r') as `v1r.${string}`,
       expiresIn: tokenSet.expiresIn,
     };
@@ -1337,7 +1509,7 @@ export class PublicOAuthFacade {
     try {
       token = decrypt(this.config, value, allowExpired);
     } catch {
-      throw new PublicOAuthError('invalid_grant', 'The refresh token is invalid or expired.');
+      throw new PublicOAuthError('invalid_grant', 'The refresh token is invalid or expired.', 400, 'refresh_token_invalid');
     }
     if (
       !value.startsWith('v1r.')
@@ -1350,7 +1522,7 @@ export class PublicOAuthFacade {
       || token.platformRefreshToken.length > 16_384
       || /\s/.test(token.platformRefreshToken)
     ) {
-      throw new PublicOAuthError('invalid_grant', 'The refresh token is invalid or expired.');
+      throw new PublicOAuthError('invalid_grant', 'The refresh token is invalid or expired.', 400, 'refresh_token_invalid');
     }
     return {
       platformRefreshToken: token.platformRefreshToken,

@@ -23,6 +23,7 @@ export type AppConfig = {
   corsAllowedOrigins: readonly string[];
   mcpBodyLimitBytes: number;
   mcpRateLimitMax: number;
+  mcpGlobalRateLimitMax: number;
   telemetryStatePath: string | null;
 };
 
@@ -335,6 +336,7 @@ export function loadConfig(env: Environment = process.env): AppConfig {
     corsAllowedOrigins: corsOrigins(env),
     mcpBodyLimitBytes: integerEnv(env, 'MCP_BODY_LIMIT_BYTES', 1_048_576, 16_384, 10_485_760),
     mcpRateLimitMax: integerEnv(env, 'MCP_RATE_LIMIT_MAX', 120, 1, 10_000),
+    mcpGlobalRateLimitMax: integerEnv(env, 'MCP_GLOBAL_RATE_LIMIT_MAX', 3_000, 1, 100_000),
     telemetryStatePath: telemetryStatePath(env),
   };
 }
