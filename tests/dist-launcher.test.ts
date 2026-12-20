@@ -59,63 +59,110 @@ async function startLauncher(env: Record<string, string>) {
   };
 }
 
-test('MCP rate limits key signed-in requests by OAuth client, anonymous ones by IP, under one global ceiling', async () => {
-  const replayStatePath = mkdtempSync(join(tmpdir(), 'mcp-spala-ai-rate-replay-'));
-  const env = {
+function rateLimitEnv(replayStatePath: string, overrides: Record<string, string>) {
+  return {
     PUBLIC_OAUTH_ENCRYPTION_SECRET: 'rate-limit-public-oauth-encryption-secret-32-bytes',
     PUBLIC_OAUTH_REPLAY_STATE_PATH: replayStatePath,
     PUBLIC_MCP_PLATFORM_SERVICE_SECRET: 'rate-limit-platform-service-secret-value-32-bytes',
     SPALA_API_BASE_URL: 'https://api.spala.ai',
-    MCP_RATE_LIMIT_MAX: '2',
-    MCP_GLOBAL_RATE_LIMIT_MAX: '5',
     TELEMETRY_DISABLED: '1',
+    ...overrides,
   };
+}
+
+// Mint access tokens the way /oauth/token does, with the server's secret.
+function accessTokenMinter(env: Record<string, string>) {
+  const facade = new PublicOAuthFacade(loadConfig({ ...env, PUBLIC_BASE_URL: 'http://localhost:4100' }));
+  return (suffix: string) => {
+    const { clientId } = facade.register({ redirect_uris: ['http://127.0.0.1:3939/callback'] });
+    return `Bearer ${facade.wrapTokenSet({
+      accessToken: `opaque-platform-access-${suffix}`,
+      refreshToken: `opaque-platform-refresh-${suffix}`,
+      expiresIn: 900,
+    }, clientId).accessToken}`;
+  };
+}
+
+function pinger(baseUrl: string) {
+  return (authorization?: string) => fetch(`${baseUrl}/mcp`, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json, text/event-stream',
+      'content-type': 'application/json',
+      ...(authorization ? { authorization } : {}),
+    },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
+  });
+}
+
+test('an anonymous flood cannot lock out signed-in users, and extra OAuth clients cannot multiply one address budget', async () => {
+  const replayStatePath = mkdtempSync(join(tmpdir(), 'mcp-spala-ai-rate-replay-'));
+  const env = rateLimitEnv(replayStatePath, {
+    MCP_RATE_LIMIT_MAX: '3',
+    MCP_ANONYMOUS_GLOBAL_RATE_LIMIT_MAX: '2',
+    MCP_AUTHENTICATED_GLOBAL_RATE_LIMIT_MAX: '100',
+    MCP_SHARED_EGRESS_CIDRS: '',
+  });
   const launcher = await startLauncher(env);
   try {
-    // Mint access tokens the way /oauth/token does, with the server's secret.
-    const facade = new PublicOAuthFacade(loadConfig({ ...env, PUBLIC_BASE_URL: 'http://localhost:4100' }));
-    const accessFor = (suffix: string) => {
-      const { clientId } = facade.register({ redirect_uris: ['http://127.0.0.1:3939/callback'] });
-      return facade.wrapTokenSet({
-        accessToken: `opaque-platform-access-${suffix}`,
-        refreshToken: `opaque-platform-refresh-${suffix}`,
-        expiresIn: 900,
-      }, clientId).accessToken;
-    };
-    const clientA = accessFor('a');
-    const clientB = accessFor('b');
-    const ping = (authorization?: string) => fetch(`${launcher.baseUrl}/mcp`, {
-      method: 'POST',
-      headers: {
-        accept: 'application/json, text/event-stream',
-        'content-type': 'application/json',
-        ...(authorization ? { authorization } : {}),
-      },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: {} }),
-    });
+    const mint = accessTokenMinter(env);
+    const ping = pinger(launcher.baseUrl);
 
-    // Anonymous requests share the per-IP bucket.
+    // Anonymous traffic hits its own global ceiling (2) before the per-IP limit (3).
     assert.equal((await ping()).status, 200);
     assert.equal((await ping()).status, 200);
     assert.equal((await ping()).status, 429);
     // An invalid bearer is anonymous too.
     assert.equal((await ping('Bearer v1a.not-a-real-token')).status, 429);
 
-    // A verified client has its own bucket although its IP bucket is spent.
-    const first = await ping(`Bearer ${clientA}`);
+    // Signed-in users are unaffected by the anonymous flood.
+    const clientA = mint('a');
+    const first = await ping(clientA);
     assert.equal(first.status, 200);
-    assert.equal(first.headers.get('ratelimit-limit'), '2');
-    assert.equal(first.headers.get('ratelimit-remaining'), '1');
-    assert.equal((await ping(`Bearer ${clientA}`)).status, 200);
-    const limitedA = await ping(`Bearer ${clientA}`);
-    assert.equal(limitedA.status, 429);
-    assert.ok(limitedA.headers.get('retry-after'));
+    assert.equal(first.headers.get('ratelimit-limit'), '3');
+    assert.equal(first.headers.get('ratelimit-remaining'), '2');
 
-    // Another client is independent until the global ceiling (5) is reached.
-    assert.equal((await ping(`Bearer ${clientB}`)).status, 200);
-    const global = await ping(`Bearer ${clientB}`);
-    assert.equal(global.status, 429);
-    assert.equal(((await global.json()) as { error: { data: { error: string } } }).error.data.error, 'rate_limit_exceeded');
+    // Fresh client registrations from the same address share its per-IP budget (3).
+    assert.equal((await ping(mint('b'))).status, 200);
+    assert.equal((await ping(mint('c'))).status, 200);
+    const multiplied = await ping(mint('d'));
+    assert.equal(multiplied.status, 429);
+    assert.ok(multiplied.headers.get('retry-after'));
+    assert.equal(((await multiplied.json()) as { error: { data: { error: string } } }).error.data.error, 'rate_limit_exceeded');
+    assert.equal((await ping(clientA)).status, 429);
+  } finally {
+    await launcher.stop();
+    rmSync(replayStatePath, { recursive: true, force: true });
+  }
+});
+
+test('shared connector egress gets a higher per-IP budget for signed-in clients, bounded per client and by the authenticated ceiling', async () => {
+  const replayStatePath = mkdtempSync(join(tmpdir(), 'mcp-spala-ai-egress-replay-'));
+  const env = rateLimitEnv(replayStatePath, {
+    MCP_RATE_LIMIT_MAX: '2',
+    MCP_ANONYMOUS_GLOBAL_RATE_LIMIT_MAX: '100',
+    MCP_AUTHENTICATED_GLOBAL_RATE_LIMIT_MAX: '5',
+    MCP_SHARED_EGRESS_RATE_LIMIT_MAX: '50',
+    MCP_SHARED_EGRESS_CIDRS: '127.0.0.0/8',
+  });
+  const launcher = await startLauncher(env);
+  try {
+    const mint = accessTokenMinter(env);
+    const ping = pinger(launcher.baseUrl);
+    const clientA = mint('a');
+    assert.equal((await ping(clientA)).status, 200);
+    assert.equal((await ping(clientA)).status, 200);
+    assert.equal((await ping(clientA)).status, 429, 'each client keeps its own limit');
+    // Other users behind the same egress address are not limited per IP (2)...
+    assert.equal((await ping(mint('b'))).status, 200);
+    assert.equal((await ping(mint('c'))).status, 200);
+    assert.equal((await ping(mint('d'))).status, 200);
+    // ...until the authenticated global ceiling (5) is reached.
+    assert.equal((await ping(mint('e'))).status, 429);
+    // Anonymous traffic from the same address keeps the normal per-IP limit.
+    assert.equal((await ping()).status, 200);
+    assert.equal((await ping()).status, 200);
+    assert.equal((await ping()).status, 429);
   } finally {
     await launcher.stop();
     rmSync(replayStatePath, { recursive: true, force: true });

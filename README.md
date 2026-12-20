@@ -116,8 +116,9 @@ Important variables:
 - `SPALA_PRICING_URL`: pricing page used for plan and payment recovery actions, for example `https://spala.ai/pricing/`.
 - `CORS_ALLOWED_ORIGINS`: comma-separated exact HTTPS browser origins. Wildcards and credentials are rejected.
 - `MCP_BODY_LIMIT_BYTES`: maximum JSON body size for MCP requests (default `1048576`).
-- `MCP_RATE_LIMIT_MAX`: maximum MCP POST requests per 60-second window for each verified OAuth client (requests with a valid access token) or, without one, for each IP address (default `120`). claude.ai users share Anthropic's egress addresses, so signed-in requests are not limited per IP.
-- `MCP_GLOBAL_RATE_LIMIT_MAX`: ceiling for all MCP POST requests together per 60-second window (default `3000`).
+- `MCP_RATE_LIMIT_MAX`: maximum MCP POST requests per 60-second window for each IP address without a valid access token, for each verified OAuth client, and for each IP address's signed-in requests (default `120`). A signed-in request counts against both its client and its address, so extra client registrations do not multiply one address's budget.
+- `MCP_SHARED_EGRESS_CIDRS` / `MCP_SHARED_EGRESS_RATE_LIMIT_MAX`: address ranges whose signed-in requests get a higher per-address budget (IPv4 or IPv6; default Anthropic's published connector egress `160.79.104.0/21,153.61.216.0/21` from platform.claude.com/docs/en/api/ip-addresses plus Cloudflare's published edge ranges from cloudflare.com/ips; budget `3000`). Every claude.ai user arrives from Anthropic's egress, and behind Cloudflare the service sees only edge addresses because the host forwards no client address. Per-client limits and the authenticated ceiling still apply.
+- `MCP_ANONYMOUS_GLOBAL_RATE_LIMIT_MAX` / `MCP_AUTHENTICATED_GLOBAL_RATE_LIMIT_MAX`: separate ceilings for all anonymous and all signed-in MCP POST requests per 60-second window (defaults `1200` and `3000`), so an anonymous flood cannot lock out signed-in users.
 
 ## Authentication
 

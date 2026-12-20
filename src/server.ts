@@ -3,6 +3,7 @@ import 'dotenv/config';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { existsSync, statSync, unlinkSync } from 'node:fs';
+import { BlockList, isIP } from 'node:net';
 import { pathToFileURL } from 'node:url';
 import { loadConfig } from './config.js';
 import {
@@ -68,7 +69,9 @@ app.set('trust proxy', 'loopback');
 
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const mcpRateBuckets = new Map<string, { count: number; resetAt: number }>();
-const mcpGlobalRateBucket = { count: 0, resetAt: 0 };
+// Global ceilings live apart from the evictable per-key map, so a flood of
+// distinct addresses cannot evict and reset them.
+const mcpGlobalRateBuckets = new Map<string, { count: number; resetAt: number }>();
 const oauthRateBuckets = new Map<string, { count: number; resetAt: number }>();
 
 function isSafeCorsOrigin(origin: string): boolean {
@@ -607,34 +610,51 @@ function setWwwAuthenticate(res: Response, error?: 'invalid_token'): void {
   );
 }
 
-// Authenticated requests are limited per verified OAuth client, so the many
-// claude.ai users who share Anthropic's egress addresses do not share one
-// bucket. Requests without a valid access token stay limited per IP address,
-// and one global ceiling bounds the whole service.
-function mcpRateLimitKey(req: Request): string {
+const sharedEgress = new BlockList();
+for (const cidr of config.mcpSharedEgressCidrs) {
+  const [address, bits] = cidr.split('/');
+  sharedEgress.addSubnet(address!, Number(bits), isIP(address!) === 6 ? 'ipv6' : 'ipv4');
+}
+
+function isSharedEgress(ip: string): boolean {
+  const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(ip)?.[1];
+  const address = mapped ?? ip;
+  const family = isIP(address);
+  return family !== 0 && sharedEgress.check(address, family === 6 ? 'ipv6' : 'ipv4');
+}
+
+type RateBucketCheck = { key: string; limit: number };
+
+// Anonymous requests (no valid access token) are limited per IP address under
+// an anonymous global ceiling. Authenticated requests count against their
+// verified OAuth client AND their IP address under a separate authenticated
+// ceiling, so an anonymous flood cannot lock out signed-in users and extra
+// client registrations cannot multiply one address's budget. Only Anthropic's
+// published connector egress, which every claude.ai user shares, gets a higher
+// per-IP budget for authenticated traffic; behind Cloudflare the service sees
+// only Cloudflare edge addresses, which are listed as shared for that reason.
+function mcpRateBucketChecks(req: Request): RateBucketCheck[] {
+  const ip = req.ip || req.socket.remoteAddress || 'unknown';
   const bearer = bearerCredential(req);
   if (bearer.kind === 'token') {
+    let clientHash: string | undefined;
     try {
-      return `client:${publicOAuth.delegatedAccessToken(bearer.token).clientHash}`;
+      clientHash = publicOAuth.delegatedAccessToken(bearer.token).clientHash;
     } catch {
       // An invalid or expired token is treated as unauthenticated.
     }
+    if (clientHash) {
+      return [
+        { key: `client:${clientHash}`, limit: config.mcpRateLimitMax },
+        { key: `auth-ip:${ip}`, limit: isSharedEgress(ip) ? config.mcpSharedEgressRateLimitMax : config.mcpRateLimitMax },
+        { key: 'global:authenticated', limit: config.mcpAuthenticatedGlobalRateLimitMax },
+      ];
+    }
   }
-  return `ip:${req.ip || req.socket.remoteAddress || 'unknown'}`;
-}
-
-function mcpRateLimited(res: Response, resetSeconds: number): void {
-  recordTelemetry('rate_limited', { surface: 'mcp' });
-  res.setHeader('Retry-After', String(resetSeconds));
-  res.status(429).json({
-    jsonrpc: '2.0',
-    id: null,
-    error: {
-      code: -32000,
-      message: 'Rate limit exceeded',
-      data: { error: 'rate_limit_exceeded', retryAfterSeconds: resetSeconds },
-    },
-  });
+  return [
+    { key: `ip:${ip}`, limit: config.mcpRateLimitMax },
+    { key: 'global:anonymous', limit: config.mcpAnonymousGlobalRateLimitMax },
+  ];
 }
 
 function mcpRateLimit(req: Request, res: Response, next: NextFunction): void {
@@ -644,34 +664,41 @@ function mcpRateLimit(req: Request, res: Response, next: NextFunction): void {
   }
 
   const now = Date.now();
-  const key = mcpRateLimitKey(req);
-  let bucket = mcpRateBuckets.get(key);
-  if (!bucket || bucket.resetAt <= now) {
-    bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
-    mcpRateBuckets.set(key, bucket);
-  }
+  const checks = mcpRateBucketChecks(req).map(check => {
+    const buckets = check.key.startsWith('global:') ? mcpGlobalRateBuckets : mcpRateBuckets;
+    let bucket = buckets.get(check.key);
+    if (!bucket || bucket.resetAt <= now) {
+      bucket = { count: 0, resetAt: now + RATE_LIMIT_WINDOW_MS };
+      buckets.set(check.key, bucket);
+    }
+    return { ...check, bucket };
+  });
 
-  const resetSeconds = Math.max(1, Math.ceil((bucket.resetAt - now) / 1_000));
-  res.setHeader('RateLimit-Limit', String(config.mcpRateLimitMax));
-  res.setHeader('RateLimit-Remaining', String(Math.max(0, config.mcpRateLimitMax - bucket.count - 1)));
-  res.setHeader('RateLimit-Reset', String(resetSeconds));
+  // Headers describe the caller's own bucket (the first check).
+  const own = checks[0]!;
+  const ownReset = Math.max(1, Math.ceil((own.bucket.resetAt - now) / 1_000));
+  res.setHeader('RateLimit-Limit', String(own.limit));
+  res.setHeader('RateLimit-Remaining', String(Math.max(0, own.limit - own.bucket.count - 1)));
+  res.setHeader('RateLimit-Reset', String(ownReset));
 
-  if (bucket.count >= config.mcpRateLimitMax) {
-    mcpRateLimited(res, resetSeconds);
+  const exhausted = checks.find(check => check.bucket.count >= check.limit);
+  if (exhausted) {
+    const resetSeconds = Math.max(1, Math.ceil((exhausted.bucket.resetAt - now) / 1_000));
+    recordTelemetry('rate_limited', { surface: 'mcp' });
+    res.setHeader('Retry-After', String(resetSeconds));
+    res.status(429).json({
+      jsonrpc: '2.0',
+      id: null,
+      error: {
+        code: -32000,
+        message: 'Rate limit exceeded',
+        data: { error: 'rate_limit_exceeded', retryAfterSeconds: resetSeconds },
+      },
+    });
     return;
   }
 
-  if (mcpGlobalRateBucket.resetAt <= now) {
-    mcpGlobalRateBucket.count = 0;
-    mcpGlobalRateBucket.resetAt = now + RATE_LIMIT_WINDOW_MS;
-  }
-  if (mcpGlobalRateBucket.count >= config.mcpGlobalRateLimitMax) {
-    mcpRateLimited(res, Math.max(1, Math.ceil((mcpGlobalRateBucket.resetAt - now) / 1_000)));
-    return;
-  }
-
-  bucket.count += 1;
-  mcpGlobalRateBucket.count += 1;
+  for (const check of checks) check.bucket.count += 1;
   if (mcpRateBuckets.size > 10_000) {
     for (const [bucketKey, candidate] of mcpRateBuckets) {
       if (candidate.resetAt <= now) mcpRateBuckets.delete(bucketKey);

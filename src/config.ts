@@ -1,3 +1,4 @@
+import { isIP } from 'node:net';
 import { isAbsolute, parse, resolve } from 'node:path';
 
 export type AppConfig = {
@@ -23,7 +24,10 @@ export type AppConfig = {
   corsAllowedOrigins: readonly string[];
   mcpBodyLimitBytes: number;
   mcpRateLimitMax: number;
-  mcpGlobalRateLimitMax: number;
+  mcpAnonymousGlobalRateLimitMax: number;
+  mcpAuthenticatedGlobalRateLimitMax: number;
+  mcpSharedEgressRateLimitMax: number;
+  mcpSharedEgressCidrs: string[];
   telemetryStatePath: string | null;
 };
 
@@ -232,6 +236,44 @@ function googleAgentIdentityRedirectUris(env: Environment): readonly string[] {
   }))];
 }
 
+// Addresses that many users share, so signed-in traffic from them gets a
+// higher per-address budget (per-client limits still apply):
+// - Anthropic's published connector egress
+//   (https://platform.claude.com/docs/en/api/ip-addresses, "Outbound IP
+//   addresses": connectors come from 160.79.104.0/21 or 153.61.216.0/21);
+// - Cloudflare's published edge ranges (https://www.cloudflare.com/ips-v4 and
+//   /ips-v6). mcp.spala.ai is proxied by Cloudflare and the host forwards no
+//   client address, so the service sees only these edge addresses.
+const DEFAULT_SHARED_EGRESS_CIDRS = [
+  '160.79.104.0/21', '153.61.216.0/21',
+  '173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+  '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17',
+  '162.158.0.0/15', '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22',
+  '2400:cb00::/32', '2606:4700::/32', '2803:f800::/32', '2405:b500::/32', '2405:8100::/32',
+  '2a06:98c0::/29', '2c0f:f248::/32',
+];
+
+function sharedEgressCidrs(env: Environment): string[] {
+  const raw = env['MCP_SHARED_EGRESS_CIDRS'];
+  if (raw === undefined) return [...DEFAULT_SHARED_EGRESS_CIDRS];
+  const entries = raw.split(',').map(entry => entry.trim()).filter(Boolean);
+  for (const entry of entries) {
+    const [address, bits, extra] = entry.split('/');
+    const family = isIP(address ?? '');
+    const prefix = Number(bits);
+    if (
+      extra !== undefined
+      || !family
+      || !/^\d{1,3}$/.test(bits ?? '')
+      || prefix < 8
+      || prefix > (family === 4 ? 32 : 128)
+    ) {
+      configError('MCP_SHARED_EGRESS_CIDRS', 'must be a comma-separated list of IPv4 or IPv6 CIDRs with prefixes of at least /8');
+    }
+  }
+  return entries;
+}
+
 function oauthEncryptionSecret(env: Environment): string {
   const value = env['PUBLIC_OAUTH_ENCRYPTION_SECRET'] || '';
   if (!value) configError('PUBLIC_OAUTH_ENCRYPTION_SECRET', 'is required');
@@ -336,7 +378,10 @@ export function loadConfig(env: Environment = process.env): AppConfig {
     corsAllowedOrigins: corsOrigins(env),
     mcpBodyLimitBytes: integerEnv(env, 'MCP_BODY_LIMIT_BYTES', 1_048_576, 16_384, 10_485_760),
     mcpRateLimitMax: integerEnv(env, 'MCP_RATE_LIMIT_MAX', 120, 1, 10_000),
-    mcpGlobalRateLimitMax: integerEnv(env, 'MCP_GLOBAL_RATE_LIMIT_MAX', 3_000, 1, 100_000),
+    mcpAnonymousGlobalRateLimitMax: integerEnv(env, 'MCP_ANONYMOUS_GLOBAL_RATE_LIMIT_MAX', 1_200, 1, 100_000),
+    mcpAuthenticatedGlobalRateLimitMax: integerEnv(env, 'MCP_AUTHENTICATED_GLOBAL_RATE_LIMIT_MAX', 3_000, 1, 100_000),
+    mcpSharedEgressRateLimitMax: integerEnv(env, 'MCP_SHARED_EGRESS_RATE_LIMIT_MAX', 3_000, 1, 100_000),
+    mcpSharedEgressCidrs: sharedEgressCidrs(env),
     telemetryStatePath: telemetryStatePath(env),
   };
 }

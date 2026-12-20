@@ -121,3 +121,21 @@ test('runtime source contains no hardcoded production platform API origin', () =
   const source = readFileSync(resolve('src/config.ts'), 'utf8');
   assert.doesNotMatch(source, /https:\/\/api\.spala\.ai/);
 });
+
+test('MCP rate-limit settings default to separate ceilings and the published shared egress ranges', () => {
+  const config = loadConfig(BASE_ENV);
+  assert.equal(config.mcpAnonymousGlobalRateLimitMax, 1_200);
+  assert.equal(config.mcpAuthenticatedGlobalRateLimitMax, 3_000);
+  assert.equal(config.mcpSharedEgressRateLimitMax, 3_000);
+  for (const cidr of ['160.79.104.0/21', '153.61.216.0/21', '104.16.0.0/13', '2606:4700::/32']) {
+    assert.ok(config.mcpSharedEgressCidrs.includes(cidr), cidr);
+  }
+  assert.deepEqual(
+    loadConfig({ ...BASE_ENV, MCP_SHARED_EGRESS_CIDRS: '10.0.0.0/8, 2001:db8::/32' }).mcpSharedEgressCidrs,
+    ['10.0.0.0/8', '2001:db8::/32'],
+  );
+  assert.deepEqual(loadConfig({ ...BASE_ENV, MCP_SHARED_EGRESS_CIDRS: '' }).mcpSharedEgressCidrs, []);
+  for (const invalid of ['0.0.0.0/0', '10.0.0.0', '10.0.0.0/33', 'example.com/24', '::/0', '10.0.0.0/8/1']) {
+    assert.throws(() => loadConfig({ ...BASE_ENV, MCP_SHARED_EGRESS_CIDRS: invalid }), /MCP_SHARED_EGRESS_CIDRS/, invalid);
+  }
+});
