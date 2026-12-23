@@ -15,10 +15,14 @@ import {
   resetProjectInstallerVersion,
   selectInstallerVersion,
 } from '../src/installerContract.js';
-import { SpalaApiError, type SpalaApiClient, type SpalaPrincipal } from '../src/spalaApi.js';
+import { createSpalaApiClient, SpalaApiError, type SpalaApiClient, type SpalaPrincipal } from '../src/spalaApi.js';
 import { deriveStartupDefaults, FREE_MAIL_DOMAIN_LABELS } from '../src/startupDefaults.js';
 import { ProjectGateway } from '../src/projectGateway.js';
 import { createHash } from 'node:crypto';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { configureTelemetry, drainTelemetry } from '../src/telemetry.js';
 
 const config = loadConfig({
   PUBLIC_BASE_URL: 'https://mcp.spala.ai',
@@ -77,6 +81,9 @@ function apiStub(overrides: Partial<SpalaApiClient> = {}): SpalaApiClient {
       };
     },
     async getProjectHandoff() { return handoff; },
+    async getProjectEnvironments() { return { hasStaging: false }; },
+    async createStagingDatabase() { throw new Error('staging create not stubbed'); },
+    async useStagingDatabase() { throw new Error('staging use not stubbed'); },
     async prepareProjectMcp() { return handoff; },
     async consumeProjectMcpBootstrap() { throw new Error('consume not stubbed'); },
     ...overrides,
@@ -132,12 +139,13 @@ test('tools/list advertises authenticated status and honest project preparation 
       organization_create: 'Create Spala Organization',
       project_list: 'List Spala Projects',
       project_create: 'Create Spala Project',
+      project_staging_database: 'Set Up Staging Database',
       project_connect: 'Connect Spala Project',
       project_select: 'Select Spala Project',
       project_get_mcp_manifest: 'Get Project MCP Manifest',
       project_get_public_context: 'Get Project Public Context',
     } as const;
-    assert.equal(tools.length, 16);
+    assert.equal(tools.length, 17);
     for (const [name, title] of Object.entries(expectedTitles)) {
       const tool = tools.find(candidate => candidate.name === name);
       assert.ok(tool, name);
@@ -1939,7 +1947,7 @@ test('the connector offers four tools; account actions run through spala_app_rea
 
     const catalog = resultJson(await client.callTool({ name: 'spala_app_read', arguments: {} }));
     assert.deepEqual((catalog.actions as Array<{ name: string }>).map(action => action.name), ['spala_help', 'docs_search', 'template_list', 'addon_list', 'account_status', 'project_list']);
-    assert.deepEqual((catalog.changeActions as Array<{ name: string }>).map(action => action.name), ['account_setup', 'organization_create', 'project_create']);
+    assert.deepEqual((catalog.changeActions as Array<{ name: string }>).map(action => action.name), ['account_setup', 'organization_create', 'project_create', 'project_staging_database']);
 
     const addons = await client.callTool({ name: 'spala_app_read', arguments: { tool: 'addon_list', arguments: { query: 'Telegram CRM', limit: 5 } } });
     assert.notEqual(addons.isError, true);
@@ -2036,4 +2044,250 @@ test('opening a project that is still being set up waits, then says "not ready" 
     assert.doesNotMatch(String(body.message), /turned off|Settings >/);
   });
   assert.equal(slow.asked(), 4);
+});
+
+type StagingReply = Response | 'hang' | 'drop';
+
+const STAGING_SECRETS = ['db-7.internal.example', 'pg-password-value', 'staging_owner_role', 'postgres://'];
+const stagingCreated = () => Response.json({
+  environment: { id: 'env-2', project_id: 'project-1', environment_type: 'staging', display_name: 'Staging', is_default: false, status: 'active' },
+  stagingDatabase: { database_name: 'app_staging', database_role: 'staging_owner_role', is_active: true, host: 'db-7.internal.example', password: 'pg-password-value' },
+}, { status: 201 });
+const stagingUsed = () => Response.json({
+  success: true,
+  projectId: 'project-1',
+  database: { database_name: 'app_staging', database_role: 'staging_owner_role', url: 'postgres://staging_owner_role@db-7.internal.example/app_staging' },
+  previousDatabase: { database_name: 'app_main' },
+});
+const upstreamError = (status: number, body: unknown) => () => Response.json(body, { status });
+
+/** Runs the tool through the real API client, with only the network replaced. */
+async function callStagingDatabase(
+  args: Record<string, unknown>,
+  replies: { create?: () => StagingReply; use?: () => StagingReply; environments?: () => StagingReply; handoff?: () => StagingReply; delayMs?: number },
+  overrides: Partial<typeof config> = {},
+) {
+  const requests: Array<{ call: string; body: unknown }> = [];
+  const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : input.toString()).pathname.replace('/api/__internal/public-mcp/v1', '');
+    requests.push({ call: `${init?.method} ${path}`, body: init?.body });
+    const reply = {
+      '/projects/project-1/staging-database': replies.create,
+      '/projects/project-1/staging-database/use': replies.use,
+      '/projects/project-1/environments': replies.environments ?? (() => Response.json({ environments: [] })),
+      '/projects/project-1/mcp-handoff': replies.handoff ?? (() => Response.json(handoff)),
+    }[path]?.();
+    assert.ok(reply, `unexpected request ${path}`);
+    if (reply === 'drop') throw new TypeError('fetch failed: db-7.internal.example');
+    if (reply === 'hang' || replies.delayMs) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = reply === 'hang' ? undefined : setTimeout(resolve, replies.delayMs);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(timer); reject(new Error('aborted')); });
+      });
+    }
+    return reply as Response;
+  }) as typeof fetch;
+  const api = createSpalaApiClient({ ...config, ...overrides }, { platformAccessToken: 'opaque-public-mcp-access', clientHash: 'a'.repeat(64) }, fetchImpl);
+  const { result, body } = await withVerifiedClient(api, async client => {
+    const called = await client.callTool({ name: 'project_staging_database', arguments: { projectId: 'project-1', ...args } });
+    return { result: called, body: resultJson(called) };
+  });
+  for (const secret of [...STAGING_SECRETS, 'opaque-public-mcp-access', config.publicMcpPlatformServiceSecret]) {
+    assert.ok(!JSON.stringify(result).includes(secret), `the result must not contain ${secret}`);
+  }
+  return { result, body, posts: requests.filter(request => request.call.startsWith('POST')) };
+}
+
+const CREATE_CALL = 'POST /projects/project-1/staging-database';
+const USE_CALL = 'POST /projects/project-1/staging-database/use';
+const CONFIRM_CALL = { tool: 'project_staging_database', arguments: { projectId: 'project-1', confirm: true } };
+
+test('project_staging_database previews the switch without writing anything', async () => {
+  const { result, body, posts } = await callStagingDatabase({}, {});
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(posts, []);
+  assert.equal(body.preview, true);
+  assert.equal(body.projectName, 'Project One');
+  const plan = (body.whatWillHappen as string[]).join(' ');
+  assert.match(plan, /new empty database with the same tables/);
+  assert.match(plan, /old database stays as it is\. It is not deleted/);
+  assert.match(plan, /Later publishes change only/);
+  assert.match(plan, /replace live keys with test keys/);
+  assert.match(String(body.warning), /will see an empty database/);
+  assert.match((body.nextSteps as string[]).join(' '), /ask for a clear yes/);
+  assert.deepEqual(body.confirmCall, CONFIRM_CALL);
+
+  for (const environments of [upstreamError(500, { error: 'db-7.internal.example' }), () => Response.json('unexpected'), () => Response.json([null, 7]), () => 'drop' as const]) {
+    const degraded = await callStagingDatabase({ confirm: false }, { environments, handoff: () => 'drop' });
+    assert.equal(degraded.body.preview, true, 'the preview works without the optional reads');
+    assert.deepEqual(degraded.posts, []);
+  }
+
+  const existing = await callStagingDatabase({}, { environments: () => Response.json([{ environment_type: 'staging' }]) });
+  assert.match((existing.body.whatWillHappen as string[]).join(' '), /already has a staging database/);
+
+  const missing = await callStagingDatabase({}, { handoff: upstreamError(404, { error: 'db-7.internal.example' }) });
+  assert.equal(missing.result.isError, true);
+  assert.equal(missing.body.error, 'not_found');
+});
+
+test('project_staging_database creates, then switches, and reports database names only', async () => {
+  const { result, body, posts } = await callStagingDatabase({ confirm: true }, { create: stagingCreated, use: stagingUsed });
+  assert.notEqual(result.isError, true);
+  assert.deepEqual(posts, [{ call: CREATE_CALL, body: undefined }, { call: USE_CALL, body: undefined }]);
+  assert.equal(body.ok, true);
+  assert.equal(body.projectId, 'project-1');
+  assert.equal(body.projectName, 'Project One');
+  assert.equal(body.database, 'app_staging');
+  assert.equal(body.previousDatabase, 'app_main');
+
+  const odd = await callStagingDatabase({ confirm: true }, {
+    create: stagingCreated,
+    use: () => Response.json({ success: true, database: { database_name: 'postgres://db-7.internal.example/x' }, previousDatabase: { database_name: 'db-7.internal.example' } }),
+    handoff: () => 'drop',
+  });
+  assert.equal(odd.body.ok, true, 'a missing project name does not block the change');
+  assert.equal(odd.body.previousDatabase, undefined, 'a value that is not a bare name is dropped');
+});
+
+test('project_staging_database continues only when the conflict says staging is already there', async () => {
+  for (const payload of [
+    { error: 'This project already has staging.' },
+    { message: 'This project already has staging.', code: 'conflict' },
+    { error: { message: 'This project already has a second database environment.' } },
+  ]) {
+    const { body, posts } = await callStagingDatabase({ confirm: true }, { create: upstreamError(409, payload), use: stagingUsed });
+    assert.deepEqual(posts.map(post => post.call), [CREATE_CALL, USE_CALL], JSON.stringify(payload));
+    assert.equal(body.ok, true);
+  }
+
+  for (const [status, payload] of [
+    [409, { error: 'Another change is running on db-7.internal.example.' }],
+    [409, { error: 'This project has no staging.' }],
+    [400, { error: 'This project already has staging.' }],
+    [423, { message: 'Locked: upgrade in progress' }],
+    [502, { error: 'db-7.internal.example refused staging_owner_role' }],
+    [503, { code: 'unavailable' }],
+  ] as const) {
+    const { result, body, posts } = await callStagingDatabase({ confirm: true }, { create: upstreamError(status, payload) });
+    assert.equal(result.isError, true);
+    assert.deepEqual(posts.map(post => post.call), [CREATE_CALL], `${status} stops before the switch`);
+    assert.equal(body.ok, false);
+    assert.equal(body.error, 'staging_database_not_created', String(status));
+  }
+
+  const forbidden = await callStagingDatabase({ confirm: true }, { create: upstreamError(403, { error: 'db-7.internal.example' }) });
+  assert.equal(forbidden.body.error, 'forbidden');
+  assert.equal((forbidden.body.action as { type: string }).type, 'review_project_access');
+  assert.equal(forbidden.posts.length, 1);
+});
+
+test('project_staging_database explains a half-finished change and how to finish it', async () => {
+  for (const [status, payload] of [
+    [409, { error: 'Another change is running.' }],
+    [403, { error: 'forbidden' }],
+    [503, { error: 'db-7.internal.example' }],
+  ] as const) {
+    const { result, body } = await callStagingDatabase({ confirm: true }, { create: stagingCreated, use: upstreamError(status, payload) });
+    assert.equal(result.isError, true);
+    assert.equal(body.ok, false);
+    assert.equal(body.error, 'staging_database_not_switched');
+    assert.match(String(body.message), /staging database exists, but the app is still on its old database/);
+    assert.match((body.nextSteps as string[]).join(' '), /finish the switch/);
+    assert.deepEqual(body.confirmCall, CONFIRM_CALL);
+  }
+
+  const repeated = await callStagingDatabase({ confirm: true }, {
+    create: upstreamError(409, { error: 'This project already has staging.' }),
+    use: upstreamError(409, { error: 'Another change is running.' }),
+  });
+  assert.match(String(repeated.body.message), /this call did not switch the app/);
+  assert.doesNotMatch(String(repeated.body.message), /still on its old database/, 'an earlier call may have switched it');
+});
+
+test('project_staging_database never claims a result it did not see', async () => {
+  const proxyPage = () => new Response('<html>504 db-7.internal.example</html>', { status: 504 });
+  const short = { publicMcpStagingDatabaseTimeoutMs: 100 };
+  for (const unseen of [() => 'hang', () => 'drop', proxyPage, () => new Response('<html></html>', { status: 502 }), () => Response.json({})] as Array<() => StagingReply>) {
+    const first = await callStagingDatabase({ confirm: true }, { create: unseen }, short);
+    assert.equal(first.body.error, 'staging_database_result_unknown');
+    assert.equal('ok' in first.body, false);
+    assert.match(String(first.body.message), /not known whether the staging database was created/);
+    assert.match((first.body.nextSteps as string[]).join(' '), /is safe/);
+    assert.deepEqual(first.posts.map(post => post.call), [CREATE_CALL]);
+
+    const second = await callStagingDatabase({ confirm: true }, { create: stagingCreated, use: unseen }, short);
+    assert.equal(second.body.error, 'staging_database_result_unknown');
+    assert.equal('ok' in second.body, false);
+    assert.match(String(second.body.message), /staging database exists.*not known whether the app has switched/);
+    assert.match((second.body.nextSteps as string[]).join(' '), /is safe/);
+  }
+});
+
+test('only the staging database writes get the longer timeout', async () => {
+  const { body } = await callStagingDatabase(
+    { confirm: true },
+    { create: stagingCreated, use: stagingUsed, delayMs: 300 },
+    { publicMcpPlatformTimeoutMs: 100, publicMcpStagingDatabaseTimeoutMs: 5_000 },
+  );
+  assert.equal(body.ok, true, 'both slow writes finish');
+  assert.equal(body.projectName, undefined, 'the equally slow read is cut off by the normal timeout');
+});
+
+test('project_staging_database needs a signed-in user and works through spala_app_build', async () => {
+  const anonymous = createSpalaPublicMcpServer(config, undefined, {});
+  const client = new Client({ name: 'mcp-test-client', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await anonymous.connect(serverTransport);
+  await client.connect(clientTransport);
+  const refused = await client.callTool({ name: 'project_staging_database', arguments: { projectId: 'project-1', confirm: true } });
+  assert.equal(refused.isError, true);
+  assert.equal(resultJson(refused).error, 'authentication_required');
+  await client.close();
+  await anonymous.close();
+
+  const calls: string[] = [];
+  const { gateway } = gatewayHarness();
+  const api = apiStub({
+    async createStagingDatabase(projectId) { calls.push(`create ${projectId}`); return { existed: false, database: 'app_staging' }; },
+    async useStagingDatabase(projectId) { calls.push(`use ${projectId}`); return { database: 'app_staging', previousDatabase: 'app_main' }; },
+  });
+  await withConnectorClient(api, gateway, async connector => {
+    const build = async (args: Record<string, unknown>) => resultJson(await connector.callTool({ name: 'spala_app_build', arguments: { tool: 'project_staging_database', ...args } }));
+    const preview = await build({ projectId: 'project-1' });
+    assert.equal(preview.preview, true);
+    assert.deepEqual(calls, []);
+    const confirmCall = preview.confirmCall as { tool: string; arguments: Record<string, unknown> };
+    assert.equal(confirmCall.tool, 'spala_app_build');
+    assert.equal((await build({ projectId: 'project-2', arguments: { projectId: 'project-1', confirm: true } })).error, 'invalid_arguments');
+    assert.deepEqual(calls, []);
+    assert.equal(resultJson(await connector.callTool({ name: confirmCall.tool, arguments: confirmCall.arguments })).ok, true);
+    assert.deepEqual(calls, ['create project-1', 'use project-1']);
+  });
+});
+
+test('project_staging_database telemetry holds outcomes only', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'spala-staging-telemetry-'));
+  try {
+    configureTelemetry(join(directory, 'state'));
+    await callStagingDatabase({}, {});
+    await callStagingDatabase({ confirm: true }, { create: stagingCreated, use: stagingUsed });
+    await callStagingDatabase({ confirm: true }, { create: stagingCreated, use: upstreamError(503, { error: 'db-7.internal.example' }) });
+    await callStagingDatabase({ confirm: true }, { create: () => 'drop' });
+    await drainTelemetry();
+    const state = join(directory, 'state');
+    const lines = readdirSync(state).filter(name => name.startsWith('events-'))
+      .flatMap(name => readFileSync(join(state, name), 'utf8').trim().split('\n'));
+    const events = lines.map(line => JSON.parse(line) as Record<string, unknown>).filter(entry => entry.event === 'project_staging_database');
+    assert.deepEqual(events.map(({ ok, outcome }) => ({ ok, outcome })), [
+      { ok: true, outcome: 'preview' },
+      { ok: true, outcome: 'switched' },
+      { ok: false, outcome: 'not_switched' },
+      { ok: undefined, outcome: 'unknown' },
+    ]);
+    assert.doesNotMatch(lines.join('\n'), /app_staging|app_main|project-1|db-7|staging_owner_role/);
+  } finally {
+    configureTelemetry(null);
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

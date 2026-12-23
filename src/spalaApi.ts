@@ -102,6 +102,20 @@ export type CreateOrganizationInput = {
   name: string;
 };
 
+/** Error code for a staging database request whose result is not known, for example after a timeout. */
+export const STAGING_DATABASE_RESULT_UNKNOWN = 'staging_database_result_unknown';
+
+export type CreatedStagingDatabase = {
+  /** True when the project had a second database before this request. */
+  existed: boolean;
+  database?: string;
+};
+
+export type UsedStagingDatabase = {
+  database?: string;
+  previousDatabase?: string;
+};
+
 export type SpalaApiClient = {
   getPrincipal(): Promise<SpalaPrincipal>;
   setupAccount(input: SetupAccountInput): Promise<SetupAccountResult>;
@@ -109,6 +123,9 @@ export type SpalaApiClient = {
   listProjects(input?: ProjectOrganizationInput): Promise<{ organization: SpalaOrganization; projects: SpalaProject[] }>;
   createProject(input: CreateProjectInput): Promise<{ organization: SpalaOrganization; project: SpalaProject }>;
   getProjectHandoff(projectId: string): Promise<ProjectMcpHandoff>;
+  getProjectEnvironments(projectId: string): Promise<{ hasStaging: boolean }>;
+  createStagingDatabase(projectId: string): Promise<CreatedStagingDatabase>;
+  useStagingDatabase(projectId: string): Promise<UsedStagingDatabase>;
   prepareProjectMcp(
     projectId: string,
     client: ProjectMcpClient,
@@ -593,6 +610,60 @@ function defaultErrorMessage(category: SpalaApiErrorCategory): string {
   return 'The Spala control-plane request failed.';
 }
 
+function objectField(raw: unknown, key: string): Record<string, unknown> | undefined {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+  const value = (raw as Record<string, unknown>)[key];
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+}
+
+/** A bare database name only. Anything shaped like a host, URL or connection string is dropped. */
+function databaseName(raw: unknown, key: string): string | undefined {
+  const name = objectField(raw, key)?.['database_name'];
+  return typeof name === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(name) ? name : undefined;
+}
+
+const STAGING_EXISTS_MESSAGES = new Set([
+  'This project already has staging.',
+  'This project already has a second database environment.',
+]);
+
+/** Many conflicts answer 409; only these exact messages mean the staging database is already there. */
+function saysStagingExists(status: number, payload: unknown): boolean {
+  if (status !== 409 || !payload || typeof payload !== 'object' || Array.isArray(payload)) return false;
+  const record = payload as Record<string, unknown>;
+  const nested = objectField(payload, 'error');
+  return [record['error'], record['message'], record['code'], nested?.['message'], nested?.['code']]
+    .some(value => typeof value === 'string' && STAGING_EXISTS_MESSAGES.has(value.trim()));
+}
+
+const STAGING_ALREADY_EXISTS = 'staging_database_exists';
+
+/** Fixed text only: these errors describe database work, so nothing the upstream wrote is carried over. */
+function stagingDatabaseError(status: number, payload: unknown): SpalaApiError {
+  if (saysStagingExists(status, payload)) {
+    return new SpalaApiError({ category: 'request_failed', status, code: STAGING_ALREADY_EXISTS, message: 'The staging database already exists.' });
+  }
+  const parsed = safeErrorPayload(payload, []);
+  const answered = Boolean(parsed.code || parsed.message);
+  // The API itself answers 502 and 503 with an error body. Without one, a proxy gave up and the work may still be running.
+  if (status === 408 || (status >= 500 && !((status === 502 || status === 503) && answered))) {
+    return stagingDatabaseResultUnknown(status);
+  }
+  const category = status === 409 || status === 423
+    ? 'request_failed'
+    : errorCategory(status, parsed.code, parsed.message);
+  return new SpalaApiError({ category, status, message: defaultErrorMessage(category) });
+}
+
+function stagingDatabaseResultUnknown(status?: number): SpalaApiError {
+  return new SpalaApiError({
+    category: 'upstream_unavailable',
+    status,
+    code: STAGING_DATABASE_RESULT_UNKNOWN,
+    message: 'The result of the staging database request is not known.',
+  });
+}
+
 function isAmbiguousProjectCreateFailure(error: unknown): error is SpalaApiError {
   if (!(error instanceof SpalaApiError)) return false;
   const ambiguousStatus = error.status === undefined
@@ -956,11 +1027,13 @@ export function createSpalaApiClient(
     query?: Record<string, string>;
     body?: Record<string, unknown>;
     sensitiveTokens?: string[];
+    timeoutMs?: number;
+    toError?: (status: number, payload: unknown) => SpalaApiError;
   }): Promise<unknown> => {
     const url = new URL(pathname, config.spalaApiBaseUrl);
     for (const [key, value] of Object.entries(options?.query || {})) url.searchParams.set(key, value);
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), config.publicMcpPlatformTimeoutMs);
+    const timeout = setTimeout(() => controller.abort(), options?.timeoutMs ?? config.publicMcpPlatformTimeoutMs);
     try {
       const response = await fetchImpl(url, {
         method,
@@ -989,6 +1062,7 @@ export function createSpalaApiClient(
       }
 
       if (!response.ok) {
+        if (options?.toError) throw options.toError(response.status, payload);
         const parsed = safeErrorPayload(payload, [
           publicMcpAccessToken,
           config.publicMcpPlatformServiceSecret,
@@ -1134,6 +1208,21 @@ export function createSpalaApiClient(
     return id;
   };
 
+  const requestStagingDatabase = async (pathname: string): Promise<unknown> => {
+    try {
+      return await requestJson('POST', pathname, {
+        timeoutMs: config.publicMcpStagingDatabaseTimeoutMs,
+        toError: stagingDatabaseError,
+      });
+    } catch (error) {
+      // No status is a timeout or a dropped connection; a success status here is an unreadable answer.
+      if (error instanceof SpalaApiError && (error.status === undefined || error.status < 300)) {
+        throw stagingDatabaseResultUnknown(error.status);
+      }
+      throw error;
+    }
+  };
+
   const verifiedProjectHandoff = (
     payload: unknown,
     expectedProjectId: string,
@@ -1243,6 +1332,33 @@ export function createSpalaApiClient(
         organization,
         projects: projects.map(project => ({ ...project, organizationId: organization.id })),
       };
+    },
+
+    async getProjectEnvironments(projectId) {
+      const payload = await requestJson('GET', PUBLIC_MCP_PLATFORM_ROUTES.projectEnvironments(normalizeProjectId(projectId)));
+      const listed = Array.isArray(payload) ? payload : (payload as { environments?: unknown } | null)?.environments;
+      return {
+        hasStaging: Array.isArray(listed) && listed.some(environment =>
+          (environment as { environment_type?: unknown } | null)?.environment_type === 'staging'
+        ),
+      };
+    },
+
+    async createStagingDatabase(projectId) {
+      try {
+        const payload = await requestStagingDatabase(PUBLIC_MCP_PLATFORM_ROUTES.projectStagingDatabase(normalizeProjectId(projectId)));
+        if (!objectField(payload, 'environment') && !objectField(payload, 'stagingDatabase')) throw stagingDatabaseResultUnknown(200);
+        return { existed: false, database: databaseName(payload, 'stagingDatabase') };
+      } catch (error) {
+        if (error instanceof SpalaApiError && error.code === STAGING_ALREADY_EXISTS) return { existed: true };
+        throw error;
+      }
+    },
+
+    async useStagingDatabase(projectId) {
+      const payload = await requestStagingDatabase(PUBLIC_MCP_PLATFORM_ROUTES.projectStagingDatabaseUse(normalizeProjectId(projectId)));
+      if ((payload as { success?: unknown } | null)?.success !== true) throw stagingDatabaseResultUnknown(200);
+      return { database: databaseName(payload, 'database'), previousDatabase: databaseName(payload, 'previousDatabase') };
     },
 
     async createProject(input) {

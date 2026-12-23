@@ -46,6 +46,7 @@ const FUNNEL = [
   'spala_start',
   'project_create',
   'project_connect',
+  'project_staging_database',
 ];
 console.log('\nFunnel');
 for (const step of FUNNEL) console.log(`  ${String(aggregate.events[step] ?? 0).padStart(6)}  ${step}`);

@@ -14,6 +14,7 @@ export type AppConfig = {
   publicOAuthBodyLimitBytes: number;
   publicMcpPlatformServiceSecret: string;
   publicMcpPlatformTimeoutMs: number;
+  publicMcpStagingDatabaseTimeoutMs: number;
   publicMcpPlatformResponseLimitBytes: number;
   publicMcpTrustedSharedRuntimeOrigins: readonly string[];
   googleAgentIdentityRedirectUris: readonly string[];
@@ -361,6 +362,8 @@ export function loadConfig(env: Environment = process.env): AppConfig {
     publicOAuthBodyLimitBytes: integerEnv(env, 'PUBLIC_OAUTH_BODY_LIMIT_BYTES', 32_768, 4_096, 1_048_576),
     publicMcpPlatformServiceSecret: platformServiceSecret(env),
     publicMcpPlatformTimeoutMs: integerEnv(env, 'PUBLIC_MCP_PLATFORM_TIMEOUT_MS', 8_000, 100, 60_000),
+    // Capped below the 300 s at which Node's fetch gives up waiting for response headers by itself.
+    publicMcpStagingDatabaseTimeoutMs: integerEnv(env, 'PUBLIC_MCP_STAGING_DATABASE_TIMEOUT_MS', 230_000, 100, 290_000),
     publicMcpPlatformResponseLimitBytes: integerEnv(env, 'PUBLIC_MCP_PLATFORM_RESPONSE_LIMIT_BYTES', 1_048_576, 1_024, 10_485_760),
     publicMcpTrustedSharedRuntimeOrigins: trustedSharedRuntimeOrigins(env),
     googleAgentIdentityRedirectUris: googleAgentIdentityRedirectUris(env),

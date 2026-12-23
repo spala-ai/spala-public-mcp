@@ -16,6 +16,7 @@ const BASE_ENV = {
   SPALA_DOCS_URL: 'https://docs.spala.ai/agents/mcp',
   CORS_ALLOWED_ORIGINS: 'https://app.spala.ai,https://client.example',
   PUBLIC_MCP_PLATFORM_TIMEOUT_MS: '2500',
+  PUBLIC_MCP_STAGING_DATABASE_TIMEOUT_MS: '210000',
   PUBLIC_MCP_PLATFORM_RESPONSE_LIMIT_BYTES: '32768',
   PUBLIC_MCP_TRUSTED_SHARED_RUNTIME_ORIGINS: 'https://runtime.spala.ai,https://runtime-2.spala.ai,https://runtime.spala.ai',
   SPALA_AGENT_A2A_RESOURCE_URL: 'https://agent.spala.ai/a2a/jsonrpc',
@@ -38,6 +39,7 @@ test('loadConfig parses strict valid configuration', () => {
   assert.equal(config.publicOAuthBodyLimitBytes, 8192);
   assert.equal(config.publicMcpPlatformServiceSecret, 'test-public-mcp-platform-service-secret-32-bytes');
   assert.equal(config.publicMcpPlatformTimeoutMs, 2500);
+  assert.equal(config.publicMcpStagingDatabaseTimeoutMs, 210_000);
   assert.equal(config.publicMcpPlatformResponseLimitBytes, 32768);
   assert.deepEqual(config.publicMcpTrustedSharedRuntimeOrigins, [
     'https://runtime.spala.ai',
@@ -61,6 +63,7 @@ test('loadConfig rejects malformed and unsafe configuration', () => {
   const invalid: Array<[string, Record<string, string>]> = [
     ['port', { PORT: '4100x' }],
     ['timeout', { PUBLIC_MCP_PLATFORM_TIMEOUT_MS: '0' }],
+    ['staging database timeout', { PUBLIC_MCP_STAGING_DATABASE_TIMEOUT_MS: '300000' }],
     ['API response limit', { PUBLIC_MCP_PLATFORM_RESPONSE_LIMIT_BYTES: '100' }],
     ['OAuth body limit', { PUBLIC_OAUTH_BODY_LIMIT_BYTES: '100' }],
     ['ticket lifetime', { PUBLIC_OAUTH_TICKET_LIFETIME_SECONDS: '10' }],

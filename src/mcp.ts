@@ -10,6 +10,7 @@ import { isProjectProvisioning, isProjectProvisioningFailed, SpalaApiError, type
 import { deriveStartupDefaults, personalWorkspaceName } from './startupDefaults.js';
 import { PUBLIC_MCP_RESOURCE, PUBLIC_MCP_SCOPE } from './publicMcpContract.js';
 import { recordTelemetry } from './telemetry.js';
+import { runStagingDatabase } from './stagingDatabase.js';
 import { projectGateway as defaultProjectGateway, ProjectGatewayError, isReadOnlyProjectTool, type ProjectGateway } from './projectGateway.js';
 import { SITE_MAX_FILES } from './siteArchive.js';
 
@@ -66,7 +67,7 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
   'Spala (mcp.spala.ai) is a managed backend platform that also hosts the frontend. It is for requests that need something that really works for other people: a web app, website, form, dashboard, internal tool or API with stored data, sign-in and a link to open. The link is public: visitors open the page and send data with no Claude account, and the app stays online after the chat ends.',
   'A complete app is built in one conversation: Spala runs the backend (Postgres database, REST endpoints, auth rules) and hosts the web page next to the API. The user ends with one live link.',
   'There are four tools. spala_start reads the signed-in account, its organizations and projects, and names the next action. spala_app_read does everything that only reads. spala_app_build creates and changes the backend. spala_website_publish puts the web page live and returns the public link.',
-  'Account-level actions run through spala_app_read and spala_app_build without a projectId. spala_app_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. spala_app_build: account_setup, organization_create, project_create. A next action named by spala_start runs this way.',
+  'Account-level actions run through spala_app_read and spala_app_build without a projectId. spala_app_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. spala_app_build: account_setup, organization_create, project_create, project_staging_database. A next action named by spala_start runs this way.',
   'Inside a project: spala_app_read with only a projectId lists that project\'s tools; spala_app_read runs the read-only ones; spala_app_build runs the ones that change the project (models, endpoints, validation, tests, publishing).',
   'Hosting: a page published as a Claude artifact cannot reach the Spala API. spala_website_publish takes projectId and the page files as files = [{ path, content }], hosts them next to the project API and returns the live link.',
   'A new project is set up in the background. The first spala_app_read waits for it; the answer project_not_ready means the same call succeeds shortly, and no user setting is involved.',
@@ -321,6 +322,26 @@ const CATALOG_LIST_JSON_SCHEMA = {
   additionalProperties: false,
 } as const;
 
+const PROJECT_STAGING_DATABASE_JSON_SCHEMA = {
+  type: 'object',
+  description: 'Give one project a separate empty staging database and move the Spala app onto it.',
+  required: ['projectId'],
+  properties: {
+    projectId: {
+      type: 'string',
+      minLength: 1,
+      maxLength: 256,
+      description: 'Project ID returned for the signed-in account.',
+    },
+    confirm: {
+      type: 'boolean',
+      default: false,
+      description: 'False explains what will happen and changes nothing. True makes the change, after the user has said yes.',
+    },
+  },
+  additionalProperties: false,
+} as const;
+
 const PROJECT_CREATE_JSON_SCHEMA = {
   type: 'object',
   description: 'Create a real Spala project in an organization available to the authenticated user.',
@@ -403,6 +424,7 @@ const TOOL_INPUT_SCHEMAS: Record<string, unknown> = {
   account_setup: ACCOUNT_SETUP_JSON_SCHEMA,
   project_list: PROJECT_LIST_JSON_SCHEMA,
   project_create: PROJECT_CREATE_JSON_SCHEMA,
+  project_staging_database: PROJECT_STAGING_DATABASE_JSON_SCHEMA,
   organization_create: ORGANIZATION_CREATE_JSON_SCHEMA,
   project_connect: PROJECT_INSTALL_SELECTOR_JSON_SCHEMA,
   project_select: PROJECT_INSTALL_SELECTOR_JSON_SCHEMA,
@@ -560,6 +582,23 @@ const TOOL_OUTPUT_SCHEMAS: Record<string, unknown> = {
     { organization: OBJECT_OUTPUT, projects: ARRAY_OUTPUT },
     ['organization', 'projects'],
   ),
+  project_staging_database: outputObject(
+    'What the switch to a staging database will do, or its result.',
+    {
+      ok: BOOLEAN_OUTPUT,
+      preview: BOOLEAN_OUTPUT,
+      projectId: STRING_OUTPUT,
+      projectName: STRING_OUTPUT,
+      database: STRING_OUTPUT,
+      previousDatabase: STRING_OUTPUT,
+      message: STRING_OUTPUT,
+      whatWillHappen: { type: 'array', items: STRING_OUTPUT },
+      warning: STRING_OUTPUT,
+      nextSteps: { type: 'array', items: STRING_OUTPUT },
+      confirmCall: OBJECT_OUTPUT,
+    },
+    ['ok', 'projectId', 'message', 'nextSteps'],
+  ),
   project_create: outputObject(
     'New Spala project and its provisioning status.',
     {
@@ -615,6 +654,7 @@ const TOOL_TITLES: Record<string, string> = {
   organization_create: 'Create Spala Organization',
   project_list: 'List Spala Projects',
   project_create: 'Create Spala Project',
+  project_staging_database: 'Set Up Staging Database',
   project_connect: 'Connect Spala Project',
   project_select: 'Select Spala Project',
   project_get_mcp_manifest: 'Get Project MCP Manifest',
@@ -702,6 +742,12 @@ const TOOL_DESCRIPTIONS = {
     'AUTH REQUIRED; WRITES TO THE SPALA CONTROL PLANE.',
     'Creates a real Spala project with the supplied project name in an accessible organization. Provisioning is asynchronous; the response reports the provisioning state, a retry interval, and a retry budget.',
     'Accepts an organization id when multiple organizations are available and automatically scopes a sole organization. This operation is not idempotent.',
+  ].join(' '),
+  projectStagingDatabase: [
+    'AUTH REQUIRED; CHANGES WHICH DATABASE THE SPALA APP USES.',
+    'Gives one project a separate empty staging database with the same tables and moves the Spala app onto it. Suits an app whose live version now runs on the user\'s own server. The old database is kept, and no records are copied.',
+    'Without confirm true it changes nothing and returns what will happen, for the user to approve. With confirm true it makes the change, which can take several minutes; repeating the call is safe.',
+    'Results contain database names only, without passwords or connection details.',
   ].join(' '),
   projectConnect: [
     'AUTH REQUIRED; IDEMPOTENT PROJECT CONNECTION WRITE. Prepares one accessible Spala project for agent access.',
@@ -835,6 +881,15 @@ export function projectToolCapabilities(config: AppConfig) {
       effect: 'write',
       authFailureHint: `Missing or invalid bearer: HTTP 401; missing ${PUBLIC_MCP_SCOPE} scope: HTTP 403; temporary service failure: HTTP 503.`,
       purpose: 'Create a real Spala project through the authenticated platform API.',
+    },
+    {
+      name: 'project_staging_database',
+      requiresAuth: true,
+      available: true,
+      effect: 'write',
+      idempotent: true,
+      authFailureHint: `Missing or invalid bearer: HTTP 401; missing ${PUBLIC_MCP_SCOPE} scope: HTTP 403; temporary service failure: HTTP 503.`,
+      purpose: 'Give a project a separate empty staging database and move the Spala app onto it. The old database is kept. Without confirm true it only explains what will happen.',
     },
     {
       name: 'project_connect',
@@ -1437,8 +1492,8 @@ async function prepareHandoff(
 export const SERVER_INSTRUCTIONS = [
   'Spala Public MCP (mcp.spala.ai) for the Spala managed backend platform.',
   'Without sign-in: spala_help, spala_get_onboarding, spala_get_tool_map, docs_search, template_list and addon_list describe Spala and search its documentation, backend templates and addons.',
-  'With OAuth sign-in to a Spala account: spala_start reports account readiness, organizations, projects and one recommended next action; account_setup, organization_create and project_create add records; project_list, project_select, project_get_public_context and project_get_mcp_manifest read project details; project_connect prepares a project for a coding agent.',
-  'Write tools only add records or prepare a connection; none delete data. A personal account needs no setup question; a company-domain account confirms its suggested company name once.',
+  'With OAuth sign-in to a Spala account: spala_start reports account readiness, organizations, projects and one recommended next action; account_setup, organization_create and project_create add records; project_list, project_select, project_get_public_context and project_get_mcp_manifest read project details; project_connect prepares a project for a coding agent; project_staging_database gives a project a separate empty staging database.',
+  'Write tools add records, prepare a connection or, after confirm true, move the Spala app to a staging database; none delete data. A personal account needs no setup question; a company-domain account confirms its suggested company name once.',
   'Access tokens are never returned, logged or placed in URLs.',
 ] as const;
 
@@ -1548,7 +1603,7 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
         discovery: ['spala_help', 'spala_get_onboarding', 'spala_get_tool_map', 'docs_search', 'template_list', 'addon_list'],
         startup: ['spala_start'],
         account: ['account_status', 'account_setup', 'organization_create'],
-        projectHandoff: ['project_list', 'project_create', 'project_connect', 'project_select', 'project_get_mcp_manifest', 'project_get_public_context'],
+        projectHandoff: ['project_list', 'project_create', 'project_staging_database', 'project_connect', 'project_select', 'project_get_mcp_manifest', 'project_get_public_context'],
       },
       toolCapabilities: [...PUBLIC_TOOL_CAPABILITIES, ...projectToolCapabilities(config)],
       authRequiredTools: projectToolCapabilities(config).map(tool => tool.name),
@@ -1899,6 +1954,37 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     }
   });
 
+  server.registerTool('project_staging_database', {
+    description: TOOL_DESCRIPTIONS.projectStagingDatabase,
+    inputSchema: {
+      projectId: z.string().trim().min(1).max(256),
+      confirm: z.boolean().default(false),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    _meta: projectAuthMetadata(config),
+  }, async ({ projectId, confirm }) => {
+    const auth = requireVerifiedPrincipal(ctx, api, 'project_staging_database');
+    if (typeof auth !== 'string') return auth;
+    const call = { tool: 'project_staging_database', arguments: { projectId, confirm: true } };
+    try {
+      const result = await runStagingDatabase(
+        api!,
+        { projectId, confirm },
+        connectorSurface ? { tool: 'spala_app_build', arguments: call } : call,
+      );
+      recordTelemetry('project_staging_database', {
+        outcome: result.outcome,
+        // An unknown result is recorded as neither success nor failure.
+        ...(result.outcome === 'unknown' ? {} : { ok: !result.isError }),
+        ...(result.error ? { code: telemetryErrorCode(result.error) } : {}),
+      });
+      return json(result.body, result.isError);
+    } catch (error) {
+      recordTelemetry('project_staging_database', { ok: false, code: telemetryErrorCode(error) });
+      return safeProjectError(error, 'project_staging_database_failed', config);
+    }
+  });
+
   server.registerTool('project_create', {
     description: TOOL_DESCRIPTIONS.projectCreate,
     inputSchema: {
@@ -2200,7 +2286,7 @@ const PROJECT_ARGUMENTS_INPUT = z.record(z.unknown()).default({}).describe('Argu
 
 /** Account-level tools that the connector offers as actions of spala_app_read / spala_app_build instead of as tools of their own. */
 export const CONNECTOR_READ_ACTIONS = ['spala_help', 'docs_search', 'template_list', 'addon_list', 'account_status', 'project_list'] as const;
-export const CONNECTOR_CHANGE_ACTIONS = ['account_setup', 'organization_create', 'project_create'] as const;
+export const CONNECTOR_CHANGE_ACTIONS = ['account_setup', 'organization_create', 'project_create', 'project_staging_database'] as const;
 /** Read actions that need no sign-in; the HTTP layer lets them through without a bearer token. */
 export const CONNECTOR_ANONYMOUS_READ_ACTIONS = ['spala_help', 'docs_search', 'template_list', 'addon_list'] as const;
 export const SITE_PUBLISH_ACTION = 'site_publish';
@@ -2299,7 +2385,16 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
   const run = (mode: 'read' | 'write', toolName: 'spala_app_read' | 'spala_app_build') => async ({ projectId, tool, arguments: args }: { projectId?: string; tool?: string; arguments: Record<string, unknown> }, extra: unknown) => {
     const actions: readonly string[] = mode === 'read' ? CONNECTOR_READ_ACTIONS : CONNECTOR_CHANGE_ACTIONS;
     const otherActions: readonly string[] = mode === 'read' ? CONNECTOR_CHANGE_ACTIONS : CONNECTOR_READ_ACTIONS;
-    if (tool && actions.includes(tool) && folded[tool]) return await runFolded(tool, args || {}, extra);
+    if (tool && actions.includes(tool) && folded[tool]) {
+      // The project id has its own field next to "arguments", so accept it there for the one account action about a project.
+      if (tool === 'project_staging_database' && projectId) {
+        if (args?.['projectId'] !== undefined && args['projectId'] !== projectId) {
+          return json({ error: 'invalid_arguments', action: tool, message: 'projectId and arguments.projectId name two different projects.' }, true);
+        }
+        return await runFolded(tool, { ...args, projectId }, extra);
+      }
+      return await runFolded(tool, args || {}, extra);
+    }
     if (tool && otherActions.includes(tool)) {
       return json({ error: 'wrong_tool', message: `${tool} ${mode === 'read' ? 'changes the account; run it with spala_app_build' : 'only reads; run it with spala_app_read'}.` }, true);
     }

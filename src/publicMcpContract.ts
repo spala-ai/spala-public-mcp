@@ -15,4 +15,7 @@ export const PUBLIC_MCP_PLATFORM_ROUTES = {
   projects: `${INTERNAL_PREFIX}/projects`,
   projectHandoff: (projectId: string) => `${INTERNAL_PREFIX}/projects/${encodeURIComponent(projectId)}/mcp-handoff`,
   projectAccessUrl: (projectId: string) => `${INTERNAL_PREFIX}/projects/${encodeURIComponent(projectId)}/access-url`,
+  projectEnvironments: (projectId: string) => `${INTERNAL_PREFIX}/projects/${encodeURIComponent(projectId)}/environments`,
+  projectStagingDatabase: (projectId: string) => `${INTERNAL_PREFIX}/projects/${encodeURIComponent(projectId)}/staging-database`,
+  projectStagingDatabaseUse: (projectId: string) => `${INTERNAL_PREFIX}/projects/${encodeURIComponent(projectId)}/staging-database/use`,
 } as const;

@@ -43,6 +43,7 @@ The server exposes 16 tools. Every tool publishes a display title, description, 
 - organization_create: creates an additional company/workspace organization for the signed-in account.
 - project_list: lists projects available to the signed-in account.
 - project_create: creates a real project for the signed-in account.
+- project_staging_database: gives a project a separate empty staging database with the same tables and moves the Spala app onto it. The old database is kept. Without `confirm: true` it only explains what will happen.
 - project_connect: reuses the dashboard's authenticated project-entry handoff, enables MCP directly on the selected project backend, then returns exact clean handoff URLs and a workspace-only installer plan.
 - project_select: compatibility alias for `project_connect`, with the same idempotent write behavior.
 - project_get_mcp_manifest: prepares the selected project's MCP and returns exact MCP and manifest URLs plus a workspace-only installer plan.
@@ -109,6 +110,7 @@ Important variables:
 - `PUBLIC_OAUTH_BODY_LIMIT_BYTES`: maximum JSON or form body size accepted by OAuth endpoints (default `32768`).
 - `PUBLIC_MCP_PLATFORM_SERVICE_SECRET`: required dedicated service credential for the fixed internal public-MCP lifecycle and typed-operation API; never print or expose this value.
 - `PUBLIC_MCP_PLATFORM_TIMEOUT_MS`: bounded timeout for fixed platform lifecycle and operation requests (default `8000`).
+- `PUBLIC_MCP_STAGING_DATABASE_TIMEOUT_MS`: timeout for each of the two `project_staging_database` write requests, which copy a database structure and can take minutes (default `230000`, maximum `290000`). Every other request keeps `PUBLIC_MCP_PLATFORM_TIMEOUT_MS`.
 - `PUBLIC_MCP_PLATFORM_RESPONSE_LIMIT_BYTES`: maximum streamed response body accepted from fixed platform and project-runtime requests (default `1048576`).
 - `PUBLIC_MCP_TRUSTED_SHARED_RUNTIME_ORIGINS`: optional comma-separated allowlist of exact HTTPS origins that may receive project-entry credentials for authoritative `/<slug>/mcp` shared-runtime mounts. Wildcards, paths, queries, credentials, and HTTP origins are rejected. Leave it empty when project MCPs use their authenticated project URL.
 - `PUBLIC_MCP_GOOGLE_AGENT_IDENTITY_REDIRECT_URIS`: optional comma-separated allowlist of exact Google Agent Identity OAuth callback URLs (`https://agentidentitycredentials.googleapis.com/v1/projects/{project}/locations/{location}/authProviders/{provider}/oauthcallback`) that dynamic client registration accepts. Unset, only the verified production callback is trusted; when set, the value replaces that list in full, so include the production callback next to any customer or staging one. Wildcards, HTTP, ports, credentials, queries, and fragments are rejected, and an empty value disables Google Agent Identity callbacks.

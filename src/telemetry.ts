@@ -50,6 +50,7 @@ const AUTH_TOOL_NAMES = [
   'organization_create',
   'project_list',
   'project_create',
+  'project_staging_database',
   'project_connect',
   'project_select',
   'project_get_mcp_manifest',
@@ -105,6 +106,11 @@ const EVENT_SCHEMAS: Record<string, Record<string, FieldType>> = {
     code: API_ERROR_CODES,
   },
   project_create: { ok: 'boolean', code: API_ERROR_CODES },
+  project_staging_database: {
+    ok: 'boolean',
+    outcome: ['preview', 'switched', 'not_switched', 'unknown', 'other'],
+    code: API_ERROR_CODES,
+  },
   project_connect: {
     ok: 'boolean',
     outcome: [

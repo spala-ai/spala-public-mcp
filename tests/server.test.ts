@@ -1854,7 +1854,7 @@ test('public MCP startup remains anonymous while native clients receive protecte
     const listed = await mcpRpc('tools/list', {}, authorization);
     assert.equal(listed.status, 200);
     const tools = ((await responseJson(listed)).result as { tools: Array<{ name: string }> }).tools;
-    assert.equal(tools.length, 16);
+    assert.equal(tools.length, 17);
 
     for (const name of [
       'spala_help',
@@ -1927,7 +1927,7 @@ test('claude.ai (Claude-User) gets the connector surface without coding-agent ha
     return ((JSON.parse(payload) as { result: { tools: Array<{ name: string; description?: string }> } }).result.tools);
   };
   const full = await list('claude-code/2.1.0');
-  assert.equal(full.length, 16);
+  assert.equal(full.length, 17);
   assert.ok(full.some(tool => tool.name === 'project_connect'));
 
   const connector = await list('Claude-User (claude-code/2.1.0; +https://support.anthropic.com/)');
@@ -2004,6 +2004,8 @@ test('connector project tools are bearer-gated at the HTTP layer and run signed 
     ['spala_app_read', { tool: 'project_list' }],
     ['spala_app_read', { tool: 'spala_help', projectId: 'project-1' }],
     ['spala_app_build', { tool: 'project_create', arguments: { name: 'X' } }],
+    ['spala_app_build', { tool: 'project_staging_database', arguments: { projectId: 'project-1', confirm: true } }],
+    ['project_staging_database', { projectId: 'project-1', confirm: true }],
   ] as const) {
     assert.equal((await action(name, args)).status, 401, `${name} ${JSON.stringify(args)} without bearer`);
   }
@@ -2208,7 +2210,7 @@ test('public discovery distinguishes the protocol authorization endpoint from da
     required: true,
     schemes: ['oauth2'],
   });
-  assert.equal((serverCard.tools as Array<Record<string, unknown>>).length, 16);
+  assert.equal((serverCard.tools as Array<Record<string, unknown>>).length, 17);
   assert.deepEqual(serverCard.resources, []);
   assert.deepEqual(serverCard.prompts, []);
 });
