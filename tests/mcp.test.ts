@@ -119,7 +119,8 @@ function resultText(result: Awaited<ReturnType<Client['callTool']>>): string {
 
 function resultJson(result: Awaited<ReturnType<Client['callTool']>>): Record<string, unknown> {
   const parsed = JSON.parse(resultText(result)) as Record<string, unknown>;
-  assert.deepEqual(result.structuredContent, parsed);
+  // An error is text only: its shape does not match the tool's output schema, and clients check it.
+  assert.deepEqual(result.structuredContent, result.isError ? undefined : parsed);
   return parsed;
 }
 
@@ -2101,6 +2102,21 @@ async function callStagingDatabase(
 const CREATE_CALL = 'POST /projects/project-1/staging-database';
 const USE_CALL = 'POST /projects/project-1/staging-database/use';
 const CONFIRM_CALL = { tool: 'project_staging_database', arguments: { projectId: 'project-1', confirm: true } };
+
+test('a refusal stays readable for a client that checks results against the listed output schemas', async () => {
+  const refuse = async () => { throw new SpalaApiError({ category: 'forbidden', status: 403, message: 'no access' }); };
+  await withVerifiedClient(apiStub({ getProjectHandoff: refuse, getProjectEnvironments: refuse, listProjects: refuse }), async client => {
+    await client.listTools();
+    for (const call of [
+      { name: 'project_staging_database', arguments: { projectId: 'project-1' } },
+      { name: 'project_list', arguments: {} },
+    ]) {
+      const refused = await client.callTool(call);
+      assert.equal(refused.isError, true, call.name);
+      assert.equal(resultJson(refused).error, 'forbidden', call.name);
+    }
+  });
+});
 
 test('project_staging_database previews the switch without writing anything', async () => {
   const { result, body, posts } = await callStagingDatabase({}, {});

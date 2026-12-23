@@ -935,7 +935,7 @@ export function projectToolCapabilities(config: AppConfig) {
 function text(value: string, isError = false): ToolResult {
   return {
     content: [{ type: 'text', text: value }],
-    structuredContent: { markdown: value },
+    ...(isError ? {} : { structuredContent: { markdown: value } }),
     isError,
   };
 }
@@ -948,7 +948,9 @@ function json(value: unknown, isError = false): ToolResult {
     : { value: normalized };
   return {
     content: [{ type: 'text', text: serialized }],
-    structuredContent,
+    // An output schema describes success. Clients validate structured content even on errors and would
+    // replace a clear refusal with a schema failure, so an error travels as text only.
+    ...(isError ? {} : { structuredContent }),
     isError,
   };
 }

@@ -29,7 +29,7 @@ https://mcp.spala.ai/mcp
 
 ## Tools
 
-The server exposes 16 tools. Every tool publishes a display title, description, input schema, and behavioral annotations through `tools/list`.
+The server exposes 17 tools. Every tool publishes a display title, description, input schema, and behavioral annotations through `tools/list`.
 
 - spala_help: explains what Spala is, what the public MCP does, and where agents should start.
 - spala_get_onboarding: returns first-call onboarding for agents, including public MCP vs project MCP boundaries.
