@@ -4,7 +4,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { loadConfig } from '../src/config.js';
 import { PROJECT_HANDOFF_COVERAGE, PROJECT_HANDOFF_COVERAGE_SHORT } from '../src/intent.js';
-import { createSpalaPublicMcpServer, SUPPORTED_INSTALL_CLIENTS } from '../src/mcp.js';
+import { createSpalaPublicMcpServer, projectToolCapabilities, PUBLIC_TOOL_CAPABILITIES, SUPPORTED_INSTALL_CLIENTS } from '../src/mcp.js';
 import {
   followNpmInstallerReleases,
   INSTALLER_REGISTRY_URL,
@@ -127,6 +127,11 @@ function resultJson(result: Awaited<ReturnType<Client['callTool']>>): Record<str
 test('tools/list advertises authenticated status and honest project preparation mutations', async () => {
   await withVerifiedClient(apiStub(), async client => {
     const { tools } = await client.listTools();
+    assert.deepEqual(
+      tools.map(tool => tool.name),
+      [...PUBLIC_TOOL_CAPABILITIES, ...projectToolCapabilities(config)].map(tool => tool.name),
+      'the live tool list and the published tool catalog must name the same tools in the same order',
+    );
     const expectedTitles = {
       spala_help: 'Learn About Spala',
       spala_get_onboarding: 'Get Spala Onboarding',

@@ -1956,37 +1956,6 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     }
   });
 
-  server.registerTool('project_staging_database', {
-    description: TOOL_DESCRIPTIONS.projectStagingDatabase,
-    inputSchema: {
-      projectId: z.string().trim().min(1).max(256),
-      confirm: z.boolean().default(false),
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
-    _meta: projectAuthMetadata(config),
-  }, async ({ projectId, confirm }) => {
-    const auth = requireVerifiedPrincipal(ctx, api, 'project_staging_database');
-    if (typeof auth !== 'string') return auth;
-    const call = { tool: 'project_staging_database', arguments: { projectId, confirm: true } };
-    try {
-      const result = await runStagingDatabase(
-        api!,
-        { projectId, confirm },
-        connectorSurface ? { tool: 'spala_app_build', arguments: call } : call,
-      );
-      recordTelemetry('project_staging_database', {
-        outcome: result.outcome,
-        // An unknown result is recorded as neither success nor failure.
-        ...(result.outcome === 'unknown' ? {} : { ok: !result.isError }),
-        ...(result.error ? { code: telemetryErrorCode(result.error) } : {}),
-      });
-      return json(result.body, result.isError);
-    } catch (error) {
-      recordTelemetry('project_staging_database', { ok: false, code: telemetryErrorCode(error) });
-      return safeProjectError(error, 'project_staging_database_failed', config);
-    }
-  });
-
   server.registerTool('project_create', {
     description: TOOL_DESCRIPTIONS.projectCreate,
     inputSchema: {
@@ -2053,6 +2022,37 @@ export function createSpalaPublicMcpServer(config: AppConfig, api?: SpalaApiClie
     } catch (error) {
       recordTelemetry('project_create', { ok: false, code: telemetryErrorCode(error) });
       return safeProjectError(error, 'project_create_failed', config);
+    }
+  });
+
+  server.registerTool('project_staging_database', {
+    description: TOOL_DESCRIPTIONS.projectStagingDatabase,
+    inputSchema: {
+      projectId: z.string().trim().min(1).max(256),
+      confirm: z.boolean().default(false),
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
+    _meta: projectAuthMetadata(config),
+  }, async ({ projectId, confirm }) => {
+    const auth = requireVerifiedPrincipal(ctx, api, 'project_staging_database');
+    if (typeof auth !== 'string') return auth;
+    const call = { tool: 'project_staging_database', arguments: { projectId, confirm: true } };
+    try {
+      const result = await runStagingDatabase(
+        api!,
+        { projectId, confirm },
+        connectorSurface ? { tool: 'spala_app_build', arguments: call } : call,
+      );
+      recordTelemetry('project_staging_database', {
+        outcome: result.outcome,
+        // An unknown result is recorded as neither success nor failure.
+        ...(result.outcome === 'unknown' ? {} : { ok: !result.isError }),
+        ...(result.error ? { code: telemetryErrorCode(result.error) } : {}),
+      });
+      return json(result.body, result.isError);
+    } catch (error) {
+      recordTelemetry('project_staging_database', { ok: false, code: telemetryErrorCode(error) });
+      return safeProjectError(error, 'project_staging_database_failed', config);
     }
   });
 
