@@ -1015,9 +1015,7 @@ type StartupProjectDiscovery = {
   projects: SpalaProject[];
 };
 
-type StartupProjectChoice = Pick<SpalaProject, 'id' | 'name' | 'status'> & {
-  organizationId?: string;
-};
+type StartupProjectChoice = Pick<SpalaProject, 'id' | 'name' | 'status' | 'organizationId' | 'appUrl'>;
 
 async function discoverStartupProjects(api: SpalaApiClient, principal: SpalaPrincipal): Promise<StartupProjectDiscovery[]> {
   return Promise.all(principal.organizations.map(async organization => ({
@@ -1032,6 +1030,7 @@ function startupProjectChoices(discovered: StartupProjectDiscovery[]): StartupPr
     name: project.name,
     status: project.status,
     ...(project.organizationId ? { organizationId: project.organizationId } : {}),
+    ...(project.appUrl ? { appUrl: project.appUrl } : {}),
   })));
 }
 
@@ -2371,9 +2370,12 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
     try {
       const site = await gateway.publishSite(api!, who.userId, projectId, parsed.data.files);
       recordTelemetry('project_gateway', { action: 'site', ok: true });
+      // The site is already live here, so a failed address lookup only means the shared link is returned.
+      const appUrl = await resolveProjectId(api!, { projectId }, ctx.verifiedPrincipal!)
+        .then(resolved => resolved?.project?.appUrl, () => undefined);
       return json({
         published: true,
-        url: site.url,
+        url: appUrl ? `${appUrl.replace(/\/+$/, '')}/` : site.url,
         files: site.files,
         ...(site.warnings.length ? { warnings: site.warnings } : {}),
         next: 'The page is live. Give the user this link now. Do not fetch the link to check it: web fetch tools refuse links that come from a tool result. To check the backend, run project_run_endpoint through spala_app_build, naming each input by its input name. Change the page by sending the files to spala_website_publish again.',

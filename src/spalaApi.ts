@@ -30,6 +30,8 @@ export type SpalaProject = {
   status: string;
   subdomain: string;
   organizationId?: string;
+  /** Public address of the running app or site. Absent until its domain is ready. */
+  appUrl?: string;
 };
 
 export type ProjectMcpHandoff = {
@@ -430,7 +432,8 @@ export function parseProjectRecord(raw: unknown): SpalaProject | undefined {
   const status = stringField(record, 'status', 128);
   const subdomain = stringField(record, 'subdomain');
   if (!id || !name || !status || !subdomain) return undefined;
-  return { id, name, status, subdomain };
+  const appUrl = parsePublicHttpsUrl(record['appUrl']);
+  return { id, name, status, subdomain, ...(appUrl ? { appUrl } : {}) };
 }
 
 export function parseProjectHandoff(raw: unknown): ProjectMcpHandoff | undefined {

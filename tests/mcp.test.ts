@@ -1972,6 +1972,27 @@ test('the connector offers four tools; account actions run through spala_app_rea
   });
 });
 
+test('the app address is returned by the project list, startup and site publishing', async () => {
+  const { api, gateway } = gatewayHarness();
+  const appUrl = 'https://project-one.organization-one.spala.app';
+  const publish = { name: 'spala_website_publish', arguments: { projectId: 'project-1', files: [{ path: 'index.html', content: 'x' }] } };
+  api.listProjects = async () => ({ organization: principal.organizations[0]!, projects: [{ ...project, id: 'project-1', appUrl }] });
+  await withConnectorClient(api, gateway, async client => {
+    assert.equal(resultJson(await client.callTool(publish)).url, `${appUrl}/`);
+  });
+  await withVerifiedClient(api, async client => {
+    assert.equal(resultJson(await client.callTool({ name: 'project_list', arguments: {} })).projects[0].appUrl, appUrl);
+    assert.ok(JSON.stringify(resultJson(await client.callTool({ name: 'spala_start', arguments: {} }))).includes(appUrl));
+  });
+
+  api.listProjects = async () => { throw new Error('unavailable'); };
+  await withConnectorClient(api, gateway, async client => {
+    const published = await client.callTool(publish);
+    assert.notEqual(published.isError, true, 'a site that is already live is never reported as failed');
+    assert.equal(resultJson(published).url, 'https://project-one.example/');
+  });
+});
+
 test('site_publish builds the archive server-side, activates it and returns only the live link', async () => {
   const { api, gateway, calls } = gatewayHarness();
   await withConnectorClient(api, gateway, async client => {
