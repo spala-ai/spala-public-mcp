@@ -589,6 +589,12 @@ test('authenticated client reuses the first builder session when the project and
     id: 'project-1', name: 'One', status: 'ready', subdomain: 'one', organizationId: 'org-1',
   });
 
+  const record = { id: 'project-1', project_name: 'One', status: 'ready', subdomain: 'one' };
+  assert.equal(parseProjectRecord({ ...record, appUrl: 'https://one.first.spala.app' })?.appUrl, 'https://one.first.spala.app');
+  for (const appUrl of ['http://one.first.spala.app', 'https://user:pass@one.first.spala.app', 'https://localhost', 42, null]) {
+    assert.deepEqual(parseProjectRecord({ ...record, appUrl }), { id: 'project-1', name: 'One', status: 'ready', subdomain: 'one' });
+  }
+
   const created = await api.createProject({ name: '  Created  ', organizationId: 'org-2' });
   assert.equal(created.organization.id, 'org-2');
   assert.equal(created.project.organizationId, 'org-2');
