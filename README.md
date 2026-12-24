@@ -114,6 +114,7 @@ Important variables:
 - `PUBLIC_MCP_PLATFORM_RESPONSE_LIMIT_BYTES`: maximum streamed response body accepted from fixed platform and project-runtime requests (default `1048576`).
 - `PUBLIC_MCP_TRUSTED_SHARED_RUNTIME_ORIGINS`: optional comma-separated allowlist of exact HTTPS origins that may receive project-entry credentials for authoritative `/<slug>/mcp` shared-runtime mounts. Wildcards, paths, queries, credentials, and HTTP origins are rejected. Leave it empty when project MCPs use their authenticated project URL.
 - `PUBLIC_MCP_GOOGLE_AGENT_IDENTITY_REDIRECT_URIS`: optional comma-separated allowlist of exact Google Agent Identity OAuth callback URLs (`https://agentidentitycredentials.googleapis.com/v1/projects/{project}/locations/{location}/authProviders/{provider}/oauthcallback`) that dynamic client registration accepts. Unset, only the verified production callback is trusted; when set, the value replaces that list in full, so include the production callback next to any customer or staging one. Wildcards, HTTP, ports, credentials, queries, and fragments are rejected, and an empty value disables Google Agent Identity callbacks.
+- `PUBLIC_MCP_OPENAI_APPS_CHALLENGE`: domain-verification token from the OpenAI plugin portal, served as plain text at `/.well-known/openai-apps-challenge`. It is public by design. Unset, that path answers 404.
 - `SPALA_DASHBOARD_URL`: dashboard origin, for example `https://dashboard.spala.ai`.
 - `SPALA_PRICING_URL`: pricing page used for plan and payment recovery actions, for example `https://spala.ai/pricing/`.
 - `CORS_ALLOWED_ORIGINS`: comma-separated exact HTTPS browser origins. Wildcards and credentials are rejected.
@@ -121,6 +122,16 @@ Important variables:
 - `MCP_RATE_LIMIT_MAX`: maximum MCP POST requests per 60-second window for each IP address without a valid access token, for each verified OAuth client, and for each IP address's signed-in requests (default `120`). A signed-in request counts against both its client and its address, so extra client registrations do not multiply one address's budget.
 - `MCP_SHARED_EGRESS_CIDRS` / `MCP_SHARED_EGRESS_RATE_LIMIT_MAX`: address ranges whose signed-in requests get a higher per-address budget (IPv4 or IPv6; default Anthropic's published connector egress `160.79.104.0/21,153.61.216.0/21` from platform.claude.com/docs/en/api/ip-addresses plus Cloudflare's published edge ranges from cloudflare.com/ips; budget `3000`). Every claude.ai user arrives from Anthropic's egress, and behind Cloudflare the service sees only edge addresses because the host forwards no client address. Per-client limits and the authenticated ceiling still apply.
 - `MCP_ANONYMOUS_GLOBAL_RATE_LIMIT_MAX` / `MCP_AUTHENTICATED_GLOBAL_RATE_LIMIT_MAX`: separate ceilings for all anonymous and all signed-in MCP POST requests per 60-second window (defaults `1200` and `3000`), so an anonymous flood cannot lock out signed-in users.
+
+## ChatGPT and Codex endpoint
+
+`/mcp/openai` serves the tools of the OpenAI plugin (`src/openaiSurface.ts`). It shares the OAuth resource `https://mcp.spala.ai/mcp` with `/mcp`, and differs in three ways:
+
+- Each operation is its own tool with a fixed schema; there is no tool that runs another tool by name.
+- A call that needs sign-in answers with a tool result whose `_meta["mcp/www_authenticate"]` holds the OAuth challenge, which is what opens ChatGPT's account-linking screen.
+- Results carry only the fields the chat needs: no profile details, billing links, installer steps or connection URLs.
+
+The endpoint is selected by path, not by User-Agent. ChatGPT's callback `https://chatgpt.com/connector_platform_oauth_redirect` depends on the `iss` parameter (RFC 9207) that this server adds to every authorization response.
 
 ## Authentication
 

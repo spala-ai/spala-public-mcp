@@ -799,6 +799,19 @@ test('DCR accepts only verified loopback, hosted, and explicit native callback c
       }), /^v1\./);
     }
 
+    const chatgpt = 'https://chatgpt.com/connector_platform_oauth_redirect';
+    const chatgptClient = facade.register({ redirect_uris: [chatgpt] });
+    assert.deepEqual(chatgptClient.redirectUris, [chatgpt]);
+    // RFC 9207: ChatGPT uses this callback only while every authorization response, errors included, names the issuer.
+    const denied = new URL(facade.authorizationErrorRedirect(
+      { client_id: chatgptClient.clientId, redirect_uri: chatgpt, state: 's' },
+      new PublicOAuthError('access_denied' as never, 'Denied.', 400),
+    )!);
+    assert.equal(denied.searchParams.get('iss'), 'https://mcp.spala.ai');
+    for (const lookalike of [`${chatgpt}/`, `${chatgpt}?x=1`, 'https://chatgpt.com/connector/oauth/abc', 'https://evil.chatgpt.com/connector_platform_oauth_redirect']) {
+      assert.throws(() => facade.register({ redirect_uris: [lookalike] }), PublicOAuthError, lookalike);
+    }
+
     const cursorBundle = facade.register({
       redirect_uris: [
         'cursor://anysphere.cursor-mcp/oauth/callback',

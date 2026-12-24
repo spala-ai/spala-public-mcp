@@ -17,6 +17,7 @@ import {
 } from '../src/installerContract.js';
 import { createSpalaApiClient, SpalaApiError, type SpalaApiClient, type SpalaPrincipal } from '../src/spalaApi.js';
 import { deriveStartupDefaults, FREE_MAIL_DOMAIN_LABELS } from '../src/startupDefaults.js';
+import { createOpenAiMcpServer } from '../src/openaiSurface.js';
 import { ProjectGateway } from '../src/projectGateway.js';
 import { createHash } from 'node:crypto';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -2310,5 +2311,91 @@ test('project_staging_database telemetry holds outcomes only', async () => {
   } finally {
     configureTelemetry(null);
     rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+// ---- ChatGPT and Codex plugin surface ----
+
+async function withOpenAiClient<T>(api: SpalaApiClient, gateway: ProjectGateway, run: (client: Client) => Promise<T>): Promise<T> {
+  const server = createOpenAiMcpServer(config, api, { verifiedPrincipal: principal, projectGateway: gateway });
+  const client = new Client({ name: 'chatgpt', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  try {
+    await client.listTools(); // makes the client validate results against the output schemas
+    return await run(client);
+  } finally {
+    await client.close();
+    await server.close();
+  }
+}
+
+test('OpenAI project tools run one fixed project operation each with server-chosen options', async () => {
+  const { api, calls } = gatewayHarness();
+  const names = ['project_get_state', 'builder_get_step_script_history', 'builder_preview_step_script', 'builder_apply_step_script',
+    'builder_get_write_operation', 'builder_continue_write_operation', 'project_validate', 'project_run_endpoint', 'data_list'];
+  const forwarded: Array<{ name: string; args: Record<string, unknown> }> = [];
+  const gateway = new ProjectGateway({
+    connector: async () => ({
+      async listTools() { return names.map(name => ({ name })); },
+      async callTool(name, args) {
+        forwarded.push({ name, args });
+        return { content: [{ type: 'text', text: JSON.stringify({ hint: 'then builder_apply_step_script' }) }] };
+      },
+      async close() {},
+    }),
+  });
+  const operationId = '7d2f0a1e-3c55-4b7e-9a55-0b8d6f1c2e11';
+  await withOpenAiClient(api, gateway, async client => {
+    const call = async (name: string, args: Record<string, unknown>) =>
+      resultJson(await client.callTool({ name, arguments: { projectId: 'project-1', ...args } }));
+    assert.deepEqual(await call('app_overview', {}), { data: { hint: 'then app_apply_changes' } });
+    await call('app_get_source', { resourceType: 'model', resourceId: 'm1' });
+    await call('app_preview_changes', { script: 'MODEL notes' });
+    await call('app_apply_changes', { script: 'MODEL notes', publish: false });
+    await call('app_check_write', { operationId });
+    await call('app_continue_changes', { operationId, action: 'publish' });
+    await call('app_validate', {});
+    await call('app_test_endpoint', { endpointId: 'e1', inputs: { a: 1 } });
+    // Stored records are the user's text and are passed on unchanged.
+    assert.deepEqual(await call('app_list_records', { model: 'notes' }), { data: { hint: 'then builder_apply_step_script' } });
+  });
+  assert.deepEqual(forwarded.map(entry => entry.name), names);
+  assert.equal(forwarded[2]!.args['captureProjectMemory'], false, 'a preview saves nothing');
+  assert.deepEqual(forwarded[3]!.args, { script: 'MODEL notes', apply: true, upsert: true, validate: true, publish: false, partial: true, responseMode: 'compact' });
+  assert.ok(calls.some(call => call.kind === 'prepare'));
+});
+
+test('OpenAI website publishing returns the public link', async () => {
+  const { api, gateway } = gatewayHarness();
+  await withOpenAiClient(api, gateway, async client => {
+    const body = resultJson(await client.callTool({ name: 'app_publish_website', arguments: { projectId: 'project-1', files: [{ path: 'index.html', content: '<h1>Hi</h1>' }] } }));
+    assert.equal((body.data as { url: string }).url, 'https://project-one.example/');
+  });
+});
+
+test('OpenAI account results leave out profile details, billing links and coding-agent steps', async () => {
+  const { gateway } = gatewayHarness();
+  await withOpenAiClient(apiStub(), gateway, async client => {
+    const texts = [];
+    for (const [name, args] of [['spala_start', {}], ['project_list', {}], ['project_create', { name: 'Notes' }], ['account_setup', { companyName: 'Acme' }]] as const) {
+      const result = await client.callTool({ name, arguments: args });
+      assert.ok(!result.isError, `${name}: ${resultText(result)}`);
+      texts.push(resultText(result));
+    }
+    assert.doesNotMatch(texts.join('\n'), /user@example\.test|billing|pricing|installer|handoff|project_connect|coding agent|mcpUrl/i);
+  });
+
+  for (const code of ['project_limit_reached', 'payment_required']) {
+    const limited = apiStub({
+      async createProject() { throw new SpalaApiError({ category: 'payment_required', message: 'Project limit reached', status: 402, code, checkoutUrl: 'https://spala.ai/checkout' }); },
+    });
+    await withOpenAiClient(limited, gateway, async client => {
+      const result = await client.callTool({ name: 'project_create', arguments: { name: 'Notes' } });
+      assert.equal(result.isError, true);
+      assert.equal(resultJson(result).error, 'plan_limit_reached');
+      assert.doesNotMatch(resultText(result), /https?:|billing|payment|upgrade/i);
+    });
   }
 });

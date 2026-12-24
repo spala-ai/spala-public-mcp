@@ -22,7 +22,14 @@ import {
   PUBLIC_TOOL_CAPABILITIES,
   SUPPORTED_INSTALL_CLIENTS,
   CONNECTOR_ANONYMOUS_READ_ACTIONS,
+  type RequestContext,
 } from './mcp.js';
+import {
+  createOpenAiMcpServer,
+  OPENAI_ACCOUNT_TOOLS,
+  OPENAI_MCP_PATH,
+  openAiSignInResult,
+} from './openaiSurface.js';
 import { createSpalaApiClient, SpalaApiError } from './spalaApi.js';
 import {
   oauthFailureReason,
@@ -224,6 +231,7 @@ function publicOAuthMetadata() {
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     code_challenge_methods_supported: ['S256'],
     scopes_supported: MCP_SCOPES,
+    authorization_response_iss_parameter_supported: true,
   };
 }
 
@@ -480,6 +488,13 @@ function authChallengeResponse(
       data: authChallengeData(),
     },
   });
+}
+
+/** ChatGPT starts account linking from a tool result that carries the challenge, so this answers with HTTP 200. */
+function openAiSignInResponse(res: Response, id: unknown, invalidToken: boolean): void {
+  recordTelemetry('mcp_auth_challenge', { invalidToken, source: 'http' });
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ jsonrpc: '2.0', id, result: openAiSignInResult(invalidToken) });
 }
 
 function insufficientScopeResponse(res: Response, id: unknown): void {
@@ -882,6 +897,10 @@ function upstreamUnavailableResponse(res: Response, id: unknown): void {
   });
 }
 
+function isMcpPath(req: Request): boolean {
+  return req.path === '/mcp' || req.path === OPENAI_MCP_PATH;
+}
+
 function jsonParseErrorHandler(err: unknown, req: Request, res: Response, next: NextFunction): void {
   const parseError = err instanceof SyntaxError || (err as { type?: unknown })?.type === 'entity.parse.failed';
   if (!parseError) {
@@ -889,7 +908,7 @@ function jsonParseErrorHandler(err: unknown, req: Request, res: Response, next: 
     return;
   }
 
-  if (req.path === '/mcp') {
+  if (isMcpPath(req)) {
     res.status(400).json({
       jsonrpc: '2.0',
       id: null,
@@ -1107,6 +1126,21 @@ app.get('/.well-known/oauth-protected-resource', (_req, res) => {
 app.get('/.well-known/oauth-protected-resource/mcp', (_req, res) => {
   setDiscoveryCache(res);
   res.json(protectedResourceMetadata());
+});
+
+// The ChatGPT and Codex endpoint is part of the same OAuth resource, so its metadata names that resource too.
+app.get(`/.well-known/oauth-protected-resource${OPENAI_MCP_PATH}`, (_req, res) => {
+  setDiscoveryCache(res);
+  res.json(protectedResourceMetadata());
+});
+
+app.get('/.well-known/openai-apps-challenge', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  if (!config.openaiAppsChallenge) {
+    res.status(404).type('text/plain').send('Not found');
+    return;
+  }
+  res.type('text/plain').send(config.openaiAppsChallenge);
 });
 
 app.get('/mcp/.well-known/oauth-protected-resource', (_req, res) => {
@@ -1501,6 +1535,11 @@ function requestsEventStream(req: Request): boolean {
   return (req.get('accept') || '').toLowerCase().includes('text/event-stream');
 }
 
+app.get(OPENAI_MCP_PATH, (_req, res) => {
+  res.setHeader('Allow', 'POST');
+  jsonRpcErrorResponse(res, 405, -32000, 'Method not allowed. Send MCP JSON-RPC requests with POST.');
+});
+
 app.get('/mcp', (req, res) => {
   // MCP Streamable HTTP: a GET whose Accept lists text/event-stream is a client opening the
   // server-to-client SSE stream. This server is stateless and never sends server-initiated
@@ -1542,7 +1581,18 @@ export function mcpSurface(req: express.Request): 'full' | 'connector' {
   return /\bClaude-User\b/i.test(String(req.headers['user-agent'] || '')) ? 'connector' : 'full';
 }
 
-app.post('/mcp', async (req, res) => {
+type McpSurface = ReturnType<typeof mcpSurface> | 'openai';
+
+async function handleMcpPost(req: Request, res: Response, surface: McpSurface): Promise<void> {
+  const openai = surface === 'openai';
+  const createServer = (api?: ReturnType<typeof createSpalaApiClient>, ctx: RequestContext = {}) => openai
+    ? createOpenAiMcpServer(config, api, ctx)
+    : createSpalaPublicMcpServer(config, api, { ...ctx, surface });
+  const challenge = (message?: string, invalidToken = false): void => {
+    if (openai) openAiSignInResponse(res, jsonRpcId(req.body), invalidToken);
+    else authChallengeResponse(res, jsonRpcId(req.body), message, invalidToken);
+  };
+
   if (!isValidJsonRpcRequest(req.body)) {
     invalidRequestResponse(res, jsonRpcId(req.body));
     return;
@@ -1556,43 +1606,42 @@ app.post('/mcp', async (req, res) => {
       });
       return;
     }
-    if (isCursorInitialize(req.body)) {
-      const challenge = await connectChallenge(req);
-      if (challenge) {
-        authChallengeResponse(res, jsonRpcId(req.body), challenge.message, challenge.invalidToken, 'connect');
+    if (!openai && isCursorInitialize(req.body)) {
+      const connect = await connectChallenge(req);
+      if (connect) {
+        authChallengeResponse(res, jsonRpcId(req.body), connect.message, connect.invalidToken, 'connect');
         return;
       }
     }
   }
 
-  if (isAuthenticatedToolCall(req.body)) {
+  if (openai ? OPENAI_ACCOUNT_TOOLS.has(String(requestedToolName(req.body))) : isAuthenticatedToolCall(req.body)) {
     if (!hasJsonRpcId(req.body)) {
       res.status(202).end();
       return;
     }
     const bearer = bearerCredential(req);
     if (bearer.kind === 'missing') {
-      authChallengeResponse(res, jsonRpcId(req.body));
+      challenge();
       return;
     }
     if (bearer.kind === 'invalid') {
-      authChallengeResponse(res, jsonRpcId(req.body), 'The OAuth access token is invalid. Reauthenticate and retry.', true);
+      challenge('The OAuth access token is invalid. Reauthenticate and retry.', true);
       return;
     }
     let delegatedAccess: ReturnType<PublicOAuthFacade['delegatedAccessToken']>;
     try {
       delegatedAccess = publicOAuth.delegatedAccessToken(bearer.token);
     } catch {
-      authChallengeResponse(res, jsonRpcId(req.body), 'Spala account session expired or was revoked. Reauthenticate and retry.', true);
+      challenge('Spala account session expired or was revoked. Reauthenticate and retry.', true);
       return;
     }
     const requestApi = createSpalaApiClient(config, delegatedAccess);
     try {
       const verifiedPrincipal = await requestApi.getPrincipal();
-      const server = createSpalaPublicMcpServer(config, requestApi, {
+      const server = createServer(requestApi, {
         verifiedPrincipal,
         oauthResource: delegatedAccess.resource,
-        surface: mcpSurface(req),
       });
       let transport: StreamableHTTPServerTransport | null = null;
       try {
@@ -1605,7 +1654,7 @@ app.post('/mcp', async (req, res) => {
     } catch (error) {
       if (!res.headersSent) {
         if (error instanceof SpalaApiError && error.category === 'authentication') {
-          authChallengeResponse(res, jsonRpcId(req.body), 'Spala account session expired or was revoked. Reauthenticate and retry.', true);
+          challenge('Spala account session expired or was revoked. Reauthenticate and retry.', true);
         } else if (error instanceof SpalaApiError && error.category === 'insufficient_scope') {
           insufficientScopeResponse(res, jsonRpcId(req.body));
         } else {
@@ -1616,7 +1665,7 @@ app.post('/mcp', async (req, res) => {
     return;
   }
 
-  const server = createSpalaPublicMcpServer(config, undefined, { surface: mcpSurface(req) });
+  const server = createServer();
   let transport: StreamableHTTPServerTransport | null = null;
   try {
     transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined });
@@ -1633,7 +1682,10 @@ app.post('/mcp', async (req, res) => {
   } finally {
     await server.close().catch(() => undefined);
   }
-});
+}
+
+app.post('/mcp', async (req, res) => handleMcpPost(req, res, mcpSurface(req)));
+app.post(OPENAI_MCP_PATH, async (req, res) => handleMcpPost(req, res, 'openai'));
 
 app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
   if (res.headersSent) {
@@ -1642,7 +1694,7 @@ app.use((error: unknown, req: Request, res: Response, next: NextFunction) => {
   }
   const tooLarge = (error as { type?: unknown })?.type === 'entity.too.large';
   const status = tooLarge ? 413 : 500;
-  if (req.path === '/mcp') {
+  if (isMcpPath(req)) {
     res.status(status).json({
       jsonrpc: '2.0',
       id: jsonRpcId(req.body),

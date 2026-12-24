@@ -142,3 +142,12 @@ test('MCP rate-limit settings default to separate ceilings and the published sha
     assert.throws(() => loadConfig({ ...BASE_ENV, MCP_SHARED_EGRESS_CIDRS: invalid }), /MCP_SHARED_EGRESS_CIDRS/, invalid);
   }
 });
+
+test('the OpenAI domain-verification token is optional and must be one printable token', () => {
+  assert.equal(loadConfig(BASE_ENV).openaiAppsChallenge, null);
+  assert.equal(loadConfig({ ...BASE_ENV, PUBLIC_MCP_OPENAI_APPS_CHALLENGE: ' ' }).openaiAppsChallenge, null);
+  assert.equal(loadConfig({ ...BASE_ENV, PUBLIC_MCP_OPENAI_APPS_CHALLENGE: 'token-1234' }).openaiAppsChallenge, 'token-1234');
+  for (const invalid of ['short', 'two words here', 'line\nbreak-token', 'x'.repeat(513)]) {
+    assert.throws(() => loadConfig({ ...BASE_ENV, PUBLIC_MCP_OPENAI_APPS_CHALLENGE: invalid }), /PUBLIC_MCP_OPENAI_APPS_CHALLENGE/);
+  }
+});

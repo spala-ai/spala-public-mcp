@@ -130,9 +130,14 @@ const REDEMPTION_LEASE_SAFETY_SECONDS = 1;
 const REDEMPTION_STATE_CHAIN_LIMIT = 64;
 const REFRESH_RESULT_CACHE_SECONDS = 60;
 const REPLAY_BUCKET_PATTERN = /^\d+$/;
+/** Issuer in the authorization server metadata; RFC 9207 requires the same string in every authorization response. */
+export const AUTHORIZATION_ISSUER = new URL(PUBLIC_MCP_RESOURCE).origin;
+
 const HOSTED_REDIRECT_URIS = new Set([
   'https://agency.spala.ai/callback',
   'https://claude.ai/api/mcp/auth_callback',
+  // ChatGPT uses this one stable callback only for servers that return `iss` (RFC 9207).
+  'https://chatgpt.com/connector_platform_oauth_redirect',
   'https://www.cursor.com/agents/mcp/oauth/callback',
   'https://www.cursor.com/bot/mcp/oauth/callback',
   'https://grok.com/connectors-oauth-exchange-code/',
@@ -1100,6 +1105,7 @@ export class PublicOAuthFacade {
     if (typeof state === 'string' && state.length > 0 && state.length <= 2_048 && !/[\0\r\n]/.test(state)) {
       callback.searchParams.set('state', state);
     }
+    callback.searchParams.set('iss', AUTHORIZATION_ISSUER);
     return callback.toString();
   }
 
@@ -1536,6 +1542,7 @@ export class PublicOAuthFacade {
     const callback = new URL(ticket.redirectUri);
     callback.searchParams.set('code', code);
     callback.searchParams.set('state', ticket.state);
+    callback.searchParams.set('iss', AUTHORIZATION_ISSUER);
     return callback.toString();
   }
 }

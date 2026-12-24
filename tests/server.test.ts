@@ -543,7 +543,7 @@ process.env['CORS_ALLOWED_ORIGINS'] = 'https://client.example';
 process.env['MCP_RATE_LIMIT_MAX'] = '1000';
 process.env['PUBLIC_OAUTH_RATE_LIMIT_MAX'] = '1000';
 
-const { app } = await import('../src/server.js');
+const { app, config } = await import('../src/server.js');
 const server = http.createServer(app);
 let baseUrl = '';
 
@@ -668,6 +668,7 @@ async function authorize(
   assert.equal(callback.origin, 'http://127.0.0.1:3939');
   assert.equal(callback.pathname, '/callback');
   assert.equal(callback.searchParams.get('state'), 'client-state');
+  assert.equal(callback.searchParams.get('iss'), 'https://mcp.spala.ai');
   const code = callback.searchParams.get('code');
   assert.ok(code);
   return { clientId, verifier, code };
@@ -734,6 +735,7 @@ test('OAuth metadata advertises public endpoints and no device flow', async () =
     token_endpoint_auth_methods_supported: ['none', 'client_secret_post'],
     code_challenge_methods_supported: ['S256'],
     scopes_supported: ['api'],
+    authorization_response_iss_parameter_supported: true,
   });
   assert.deepEqual(
     await responseJson(await fetch(`${baseUrl}/.well-known/oauth-authorization-server/mcp`)),
@@ -2496,4 +2498,86 @@ test('the reference MCP client opens the GET stream once and stops after the 405
   const gets = requests.filter(request => request.method === 'GET');
   assert.deepEqual(gets, [{ method: 'GET', status: 405 }]);
   assert.ok(requests.some(request => request.method === 'POST' && request.status === 200));
+});
+
+const openAiRpc = (method: string, params: Record<string, unknown>, authorization?: string) => fetch(`${baseUrl}/mcp/openai`, {
+  method: 'POST',
+  headers: {
+    accept: 'application/json, text/event-stream',
+    'content-type': 'application/json',
+    ...(authorization ? { authorization } : {}),
+  },
+  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params }),
+});
+
+async function rpcResult(response: globalThis.Response): Promise<Record<string, any>> {
+  const raw = await response.text();
+  const payload = raw.trim().startsWith('{') ? raw : (raw.split('\n').find(line => line.startsWith('data:')) || '').slice(5);
+  return (JSON.parse(payload) as { result: Record<string, any> }).result;
+}
+
+test('/mcp/openai lists individually reviewable tools with full annotations and sign-in schemes', async () => {
+  const response = await openAiRpc('tools/list', {});
+  assert.equal(response.status, 200);
+  const { tools } = await rpcResult(response);
+  assert.deepEqual(tools.map((tool: { name: string }) => tool.name).sort(), [
+    'account_setup', 'app_apply_changes', 'app_check_write', 'app_continue_changes', 'app_get_source', 'app_list_records',
+    'app_overview', 'app_preview_changes', 'app_publish_website', 'app_test_endpoint', 'app_validate',
+    'project_create', 'project_list', 'spala_help', 'spala_start',
+  ]);
+  for (const tool of tools) {
+    for (const hint of ['readOnlyHint', 'destructiveHint', 'openWorldHint']) {
+      assert.equal(typeof tool.annotations[hint], 'boolean', `${tool.name} ${hint}`);
+    }
+    assert.ok(tool.title && tool.outputSchema, tool.name);
+    assert.deepEqual(tool.securitySchemes, tool.name === 'spala_help'
+      ? [{ type: 'noauth' }]
+      : [{ type: 'oauth2', scopes: ['api'] }], tool.name);
+    // No tool may take the name of another operation: OpenAI refuses generic executors.
+    assert.ok(!('tool' in tool.inputSchema.properties) && !('arguments' in tool.inputSchema.properties), tool.name);
+    assert.doesNotMatch(JSON.stringify(tool), /claude|cursor|installer|pricing|handoff|\bMCP\b/i, tool.name);
+  }
+});
+
+test('/mcp/openai asks for sign-in with a tool-level challenge and answers signed-in calls', async () => {
+  const help = await rpcResult(await openAiRpc('tools/call', { name: 'spala_help', arguments: {} }));
+  assert.ok(!help.isError);
+
+  for (const [authorization, error] of [[undefined, 'insufficient_scope'], ['Bearer not-a-token', 'invalid_token']] as const) {
+    const response = await openAiRpc('tools/call', { name: 'spala_start', arguments: {} }, authorization);
+    assert.equal(response.status, 200);
+    const result = await rpcResult(response);
+    assert.equal(result.isError, true);
+    const [challenge] = result._meta['mcp/www_authenticate'];
+    assert.match(challenge, /resource_metadata="https:\/\/mcp\.spala\.ai\/\.well-known\/oauth-protected-resource\/mcp"/);
+    assert.match(challenge, new RegExp(`error="${error}", error_description="[^"]+"`));
+  }
+
+  const authorization = await authorize('dashboard-valid');
+  const token = await responseJson(await redeem(authorization.clientId, authorization.code, authorization.verifier));
+  const started = await rpcResult(await openAiRpc('tools/call', { name: 'spala_start', arguments: {} }, `Bearer ${token.access_token as string}`));
+  assert.ok(!started.isError, JSON.stringify(started));
+  assert.equal(typeof started.structuredContent.data.accountReady, 'boolean');
+});
+
+test('/mcp/openai metadata names the shared OAuth resource and the challenge path is closed until configured', async () => {
+  const metadata = await responseJson(await fetch(`${baseUrl}/.well-known/oauth-protected-resource/mcp/openai`));
+  assert.equal(metadata.resource, 'https://mcp.spala.ai/mcp');
+  assert.equal((await fetch(`${baseUrl}/mcp/openai`)).status, 405);
+  assert.equal((await fetch(`${baseUrl}/.well-known/openai-apps-challenge`)).status, 404);
+  const invalid = await fetch(`${baseUrl}/mcp/openai`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{' });
+  assert.equal((await responseJson(invalid)).jsonrpc, '2.0');
+});
+
+test('the configured OpenAI domain token is served as exact plain text', async () => {
+  const mutable = config as { openaiAppsChallenge: string | null };
+  mutable.openaiAppsChallenge = 'openai-domain-token-123';
+  try {
+    const response = await fetch(`${baseUrl}/.well-known/openai-apps-challenge`);
+    assert.equal(response.status, 200);
+    assert.match(response.headers.get('content-type') || '', /^text\/plain/);
+    assert.equal(await response.text(), 'openai-domain-token-123');
+  } finally {
+    mutable.openaiAppsChallenge = null;
+  }
 });

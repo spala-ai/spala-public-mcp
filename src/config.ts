@@ -18,6 +18,7 @@ export type AppConfig = {
   publicMcpPlatformResponseLimitBytes: number;
   publicMcpTrustedSharedRuntimeOrigins: readonly string[];
   googleAgentIdentityRedirectUris: readonly string[];
+  openaiAppsChallenge: string | null;
   spalaAgentA2aResourceUrl: string | null;
   dashboardUrl: string;
   pricingUrl: string;
@@ -237,6 +238,16 @@ function googleAgentIdentityRedirectUris(env: Environment): readonly string[] {
   }))];
 }
 
+/** Public domain-verification token that the OpenAI plugin portal shows for this host. */
+function openaiAppsChallenge(env: Environment): string | null {
+  const token = env['PUBLIC_MCP_OPENAI_APPS_CHALLENGE']?.trim();
+  if (!token) return null;
+  if (!/^[\x21-\x7e]{8,512}$/.test(token)) {
+    configError('PUBLIC_MCP_OPENAI_APPS_CHALLENGE', 'must be the exact token from the OpenAI plugin portal, 8 to 512 printable characters without spaces');
+  }
+  return token;
+}
+
 // Addresses that many users share, so signed-in traffic from them gets a
 // higher per-address budget (per-client limits still apply):
 // - Anthropic's published connector egress
@@ -367,6 +378,7 @@ export function loadConfig(env: Environment = process.env): AppConfig {
     publicMcpPlatformResponseLimitBytes: integerEnv(env, 'PUBLIC_MCP_PLATFORM_RESPONSE_LIMIT_BYTES', 1_048_576, 1_024, 10_485_760),
     publicMcpTrustedSharedRuntimeOrigins: trustedSharedRuntimeOrigins(env),
     googleAgentIdentityRedirectUris: googleAgentIdentityRedirectUris(env),
+    openaiAppsChallenge: openaiAppsChallenge(env),
     spalaAgentA2aResourceUrl: optionalA2aResourceUrl(env),
     dashboardUrl: absoluteUrl(env, 'SPALA_DASHBOARD_URL', 'https://dashboard.spala.ai', {
       originOnly: true,
