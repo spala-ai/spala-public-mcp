@@ -3,7 +3,7 @@ import { ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
 import { templateCatalog } from './catalog.js';
 import type { AppConfig } from './config.js';
-import { createSpalaPublicMcpServer, type RequestContext } from './mcp.js';
+import { createSpalaPublicMcpServer, publishedSiteUrl, type RequestContext } from './mcp.js';
 import {
   projectGateway as defaultProjectGateway,
   ProjectGatewayError,
@@ -133,7 +133,7 @@ function pick(value: unknown, fields: readonly string[]): Fields {
 }
 
 const organizationView = (value: unknown) => pick(value, ['id', 'name']);
-const projectView = (value: unknown) => pick(value, ['id', 'name', 'status', 'organizationId', 'organizationName']);
+const projectView = (value: unknown) => pick(value, ['id', 'name', 'status', 'organizationId', 'organizationName', 'appUrl']);
 
 /** Rewrites a refused account call: same reason and choices, no billing or pricing links. */
 function accountFailure(result: ToolResult): ToolResult {
@@ -459,7 +459,8 @@ export function createOpenAiMcpServer(config: AppConfig, api?: SpalaApiClient, c
     try {
       const site = await gateway.publishSite(api!, principal.user.id || principal.subject, projectId, files);
       recordTelemetry('project_gateway', { action: 'site', ok: true });
-      return success({ url: site.url, files: site.files, ...(site.warnings.length ? { warnings: site.warnings } : {}) }, 'The site is live. Give the user the link.');
+      const url = await publishedSiteUrl(api!, projectId, principal, site.url);
+      return success({ url, files: site.files, ...(site.warnings.length ? { warnings: site.warnings } : {}) }, 'The site is live. Give the user the link.');
     } catch (error) {
       recordTelemetry('project_gateway', { action: 'site', ok: false });
       return projectFailure(error);

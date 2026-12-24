@@ -2394,6 +2394,14 @@ test('OpenAI website publishing returns the public link', async () => {
     const body = resultJson(await client.callTool({ name: 'app_publish_website', arguments: { projectId: 'project-1', files: [{ path: 'index.html', content: '<h1>Hi</h1>' }] } }));
     assert.equal((body.data as { url: string }).url, 'https://project-one.example/');
   });
+  const appUrl = 'https://project-one.organization-one.spala.app';
+  api.listProjects = async () => ({ organization: principal.organizations[0]!, projects: [{ ...project, id: 'project-1', appUrl }] });
+  await withOpenAiClient(api, gateway, async client => {
+    const body = resultJson(await client.callTool({ name: 'app_publish_website', arguments: { projectId: 'project-1', files: [{ path: 'index.html', content: '<h1>Hi</h1>' }] } }));
+    assert.equal((body.data as { url: string }).url, `${appUrl}/`);
+    const listed = resultJson(await client.callTool({ name: 'project_list', arguments: {} }));
+    assert.equal((listed.data as { projects: Array<{ appUrl?: string }> }).projects[0]!.appUrl, appUrl);
+  });
 });
 
 test('OpenAI account results leave out profile details, billing links and coding-agent steps', async () => {
