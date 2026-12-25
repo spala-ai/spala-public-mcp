@@ -244,6 +244,8 @@ const OPERATION_ID = z.string().uuid().describe('operationId from an earlier app
 
 type Hints = { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
 const PRIVATE_READ: Hints = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
+// Starts work inside the user's own project without changing or deleting anything there.
+const PRIVATE_START: Hints = { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false };
 const PUBLIC_WRITE: Hints = { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true };
 
 export function createOpenAiMcpServer(config: AppConfig, api?: SpalaApiClient, ctx: RequestContext = {}): McpServer {
@@ -366,7 +368,7 @@ export function createOpenAiMcpServer(config: AppConfig, api?: SpalaApiClient, c
 
   register('app_overview', {
     title: 'View app backend',
-    description: 'Shows the data models, endpoints and other resources of one Spala project, with their IDs and publish state.',
+    description: 'Lists what one Spala project contains: its data models, endpoints and other resources, with their IDs and publish state. Reads this list only; it runs and changes nothing.',
     inputSchema: {
       projectId: PROJECT_ID,
       detailed: z.boolean().default(false).describe('Include fields, inputs and resource IDs in full.'),
@@ -430,14 +432,14 @@ export function createOpenAiMcpServer(config: AppConfig, api?: SpalaApiClient, c
 
   register('app_validate', {
     title: 'Validate app backend',
-    description: 'Checks a whole project for errors and returns a report. The first call starts the check and returns a jobId; later calls with that jobId return the result. App data and resources stay as they are.',
+    description: 'Checks a whole project for errors and returns a report. Without a jobId it starts a new check in the background and returns its jobId; with that jobId it returns the result. App data and resources stay as they are.',
     inputSchema: { projectId: PROJECT_ID, jobId: z.string().trim().min(1).max(256).optional().describe('jobId from an earlier app_validate call.') },
-    annotations: PRIVATE_READ,
+    annotations: PRIVATE_START,
   }, ({ projectId, jobId }) => project(projectId, 'project_validate', { background: true, ...(jobId ? { jobId } : {}) }, 'read'));
 
   register('app_test_endpoint', {
-    title: 'Run app endpoint',
-    description: 'Runs one endpoint of a project with the given inputs and returns its response. The endpoint really runs, so it can write records or call outside services the project is connected to.',
+    title: 'Test app endpoint',
+    description: 'Sends one test request to one HTTP endpoint that the user built in their own project, and returns the response. It cannot run Spala operations or other tools. The endpoint really runs, so it can write records or call outside services the project is connected to.',
     inputSchema: {
       projectId: PROJECT_ID,
       endpointId: z.string().trim().min(1).max(256).describe('Endpoint ID from app_overview with detailed true.'),

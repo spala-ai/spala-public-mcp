@@ -2525,6 +2525,9 @@ test('/mcp/openai lists individually reviewable tools with full annotations and 
     'app_overview', 'app_preview_changes', 'app_publish_website', 'app_test_endpoint', 'app_validate',
     'project_create', 'project_list', 'spala_help', 'spala_start',
   ]);
+  // Starting a check creates a job, so it is not a pure read; it still changes nothing in the app.
+  const validate = tools.find((tool: { name: string }) => tool.name === 'app_validate');
+  assert.deepEqual(validate.annotations, { title: 'Validate app backend', readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false });
   for (const tool of tools) {
     for (const hint of ['readOnlyHint', 'destructiveHint', 'openWorldHint']) {
       assert.equal(typeof tool.annotations[hint], 'boolean', `${tool.name} ${hint}`);
