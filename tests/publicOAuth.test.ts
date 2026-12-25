@@ -251,6 +251,44 @@ test('authorization code redemption permits omitted resource and rejects a suppl
   }
 });
 
+test('an authorization request without a resource is granted for the MCP server only', async () => {
+  const statePath = mkdtempSync(join(tmpdir(), 'public-oauth-default-resource-'));
+  try {
+    const facade = new PublicOAuthFacade(testConfig(statePath));
+    const { clientId } = facade.register({ redirect_uris: [REDIRECT_URI] });
+    const issueCode = () => {
+      const ticket = facade.createAuthorizationTicket({
+        client_id: clientId,
+        redirect_uri: REDIRECT_URI,
+        response_type: 'code',
+        scope: PUBLIC_MCP_SCOPE,
+        state: 'default-resource-state',
+        code_challenge_method: 'S256',
+        code_challenge: createHash('sha256').update(VERIFIER, 'utf8').digest('base64url'),
+      });
+      const approval = facade.prepareApproval(ticket, APPROVAL_PROOF);
+      const { callbackUrl } = facade.approve(approval, 'platform-grant-code-valid-for-tests', 300);
+      return new URL(callbackUrl).searchParams.get('code');
+    };
+    const redeemInput = {
+      grant_type: 'authorization_code',
+      client_id: clientId,
+      redirect_uri: REDIRECT_URI,
+      code_verifier: VERIFIER,
+    };
+    const redeemed = await facade.redeem({ ...redeemInput, code: issueCode() }, async () => PLATFORM_TOKENS);
+    assert.equal(redeemed.resource, RESOURCE);
+    redeemed.complete();
+
+    await assert.rejects(
+      facade.redeem({ ...redeemInput, code: issueCode(), resource: A2A_RESOURCE }, async () => PLATFORM_TOKENS),
+      (error: unknown) => error instanceof PublicOAuthError && error.error === 'invalid_grant',
+    );
+  } finally {
+    rmSync(statePath, { recursive: true, force: true });
+  }
+});
+
 test('a failed platform exchange reserves the exact code binding for a safe retry', async () => {
   const statePath = mkdtempSync(join(tmpdir(), 'public-oauth-retryable-code-'));
   try {
@@ -493,6 +531,7 @@ test('OAuth failures carry a reason code for each check', () => {
     assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, state: undefined })), 'state_missing');
     assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, scope: 'other' })), 'scope_invalid');
     assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, resource: 'https://other.example' })), 'resource_invalid');
+    assert.equal(reasonOf(() => facade.createAuthorizationTicket({ ...base, resource: '' })), 'resource_invalid');
   } finally {
     rmSync(statePath, { recursive: true, force: true });
   }

@@ -1066,7 +1066,8 @@ export class PublicOAuthFacade {
     if (input['response_type'] !== 'code') {
       throw new PublicOAuthError('unsupported_response_type', 'Only authorization code flow is supported.', 400, 'response_type_unsupported');
     }
-    const resource = this.requireAllowedResource(input['resource']);
+    // RFC 8707 makes `resource` optional. OpenAI's plugin portal omits it; such a grant is for this MCP server only.
+    const resource = this.requireAllowedResource(input['resource'] === undefined ? PUBLIC_MCP_RESOURCE : input['resource']);
     if (input['scope'] !== PUBLIC_MCP_SCOPE) {
       throw new PublicOAuthError('invalid_scope', `The OAuth scope must be ${PUBLIC_MCP_SCOPE}.`, 400, 'scope_invalid');
     }
