@@ -808,7 +808,10 @@ test('DCR accepts only verified loopback, hosted, and explicit native callback c
       new PublicOAuthError('access_denied' as never, 'Denied.', 400),
     )!);
     assert.equal(denied.searchParams.get('iss'), 'https://mcp.spala.ai');
-    for (const lookalike of [`${chatgpt}/`, `${chatgpt}?x=1`, 'https://chatgpt.com/connector/oauth/abc', 'https://evil.chatgpt.com/connector_platform_oauth_redirect']) {
+    // The published plugin signs in through its own callback ID; every other connector's ID stays refused.
+    const plugin = 'https://chatgpt.com/connector/oauth/ZSM9AUNr4-9a';
+    assert.deepEqual(facade.register({ redirect_uris: [plugin] }).redirectUris, [plugin]);
+    for (const lookalike of [`${chatgpt}/`, `${chatgpt}?x=1`, `${plugin}/`, `${plugin}b`, 'https://chatgpt.com/connector/oauth/abc', 'https://evil.chatgpt.com/connector_platform_oauth_redirect']) {
       assert.throws(() => facade.register({ redirect_uris: [lookalike] }), PublicOAuthError, lookalike);
     }
 

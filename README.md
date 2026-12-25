@@ -131,7 +131,7 @@ Important variables:
 - A call that needs sign-in answers with a tool result whose `_meta["mcp/www_authenticate"]` holds the OAuth challenge, which is what opens ChatGPT's account-linking screen.
 - Results carry only the fields the chat needs: no profile details, billing links, installer steps or connection URLs.
 
-The endpoint is selected by path, not by User-Agent. ChatGPT's callback `https://chatgpt.com/connector_platform_oauth_redirect` depends on the `iss` parameter (RFC 9207) that this server adds to every authorization response.
+The endpoint is selected by path, not by User-Agent. ChatGPT's callback `https://chatgpt.com/connector_platform_oauth_redirect` depends on the `iss` parameter (RFC 9207) that this server adds to every authorization response. The published plugin uses its own callback `https://chatgpt.com/connector/oauth/ZSM9AUNr4-9a`, shown on its MCP page in the OpenAI portal; if OpenAI ever changes that ID, update `HOSTED_REDIRECT_URIS`.
 
 ## Authentication
 

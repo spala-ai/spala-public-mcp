@@ -138,6 +138,9 @@ const HOSTED_REDIRECT_URIS = new Set([
   'https://claude.ai/api/mcp/auth_callback',
   // ChatGPT uses this one stable callback only for servers that return `iss` (RFC 9207).
   'https://chatgpt.com/connector_platform_oauth_redirect',
+  // The published Spala plugin's own callback, shown on its MCP page in the OpenAI portal. Only this exact ID:
+  // anyone can create a connector with another one.
+  'https://chatgpt.com/connector/oauth/ZSM9AUNr4-9a',
   'https://www.cursor.com/agents/mcp/oauth/callback',
   'https://www.cursor.com/bot/mcp/oauth/callback',
   'https://grok.com/connectors-oauth-exchange-code/',
