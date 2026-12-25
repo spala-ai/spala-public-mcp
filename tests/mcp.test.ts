@@ -2388,6 +2388,47 @@ test('OpenAI project tools run one fixed project operation each with server-chos
   assert.ok(calls.some(call => call.kind === 'prepare'));
 });
 
+test('OpenAI save results name the one call that finishes a stopped save', async () => {
+  const { api } = gatewayHarness();
+  const operationId = '7d2f0a1e-3c55-4b7e-9a55-0b8d6f1c2e11';
+  let answer: Record<string, unknown> = {};
+  const gateway = new ProjectGateway({
+    connector: async () => ({
+      async listTools() { return [{ name: 'builder_apply_step_script' }]; },
+      async callTool() { return { content: [{ type: 'text', text: JSON.stringify(answer) }] }; },
+      async close() {},
+    }),
+  });
+  await withOpenAiClient(api, gateway, async client => {
+    const next = async (nextCall?: unknown) => {
+      answer = { status: 'any', ...(nextCall ? { nextCall } : {}) };
+      const result = await client.callTool({ name: 'app_apply_changes', arguments: { projectId: 'project-1', script: 'MODEL notes' } });
+      return resultJson(result).next as string | undefined;
+    };
+    const continueWith = (args: Record<string, unknown>) => next({ tool: 'builder_continue_write_operation', args: { operationId, ...args } });
+    const review = await continueWith({ action: 'accept_repairs', acceptedRepairFingerprint: 'abc123' });
+    assert.match(review!, /app_continue_changes/);
+    assert.match(review!, /"action":"accept_repairs","acceptedRepairFingerprint":"abc123"/);
+    assert.match(review!, new RegExp(operationId));
+    const draft = await continueWith({ action: 'publish' });
+    assert.match(draft!, /not live yet.*app_continue_changes.*"action":"publish"/);
+    assert.equal(await continueWith({ action: 'abandon' }), undefined);
+    assert.equal(await next({ tool: 'builder_get_write_operation', args: { operationId } }), undefined);
+    assert.equal(await next(), undefined);
+  });
+});
+
+test('OpenAI help returns the Step Script format without an account', async () => {
+  const { api, gateway } = gatewayHarness();
+  await withOpenAiClient(api, gateway, async client => {
+    const guide = (resultJson(await client.callTool({ name: 'spala_help', arguments: {} })).data as { stepScriptGuide: string }).stepScriptGuide;
+    for (const part of ['MODEL ', 'FIELD ', 'ENDPOINT GET ', 'RESOURCE_SEMANTICS {', 'TRANSACTION', 'SCHEDULE ']) assert.ok(guide.includes(part), part);
+    // A result named like its model is returned as plain text, so no example may do that.
+    const models = new Set([...guide.matchAll(/^(?:MODEL|FIND_MANY|FIND_ONE) (\w+)/gm)].map(match => match[1]));
+    for (const [, name] of guide.matchAll(/^RETURN (\w+)$/gm)) assert.ok(!models.has(name), `RETURN ${name}`);
+  });
+});
+
 test('OpenAI website publishing returns the public link', async () => {
   const { api, gateway } = gatewayHarness();
   await withOpenAiClient(api, gateway, async client => {

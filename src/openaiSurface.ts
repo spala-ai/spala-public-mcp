@@ -11,6 +11,7 @@ import {
 } from './projectGateway.js';
 import { PUBLIC_MCP_RESOURCE, PUBLIC_MCP_SCOPE } from './publicOAuth.js';
 import { SITE_MAX_FILES } from './siteArchive.js';
+import { STEP_SCRIPT_GUIDE } from './stepScriptGuide.js';
 import { SpalaApiError, type SpalaApiClient } from './spalaApi.js';
 import { recordTelemetry } from './telemetry.js';
 
@@ -57,6 +58,7 @@ export const OPENAI_SERVER_INSTRUCTIONS = [
   'Spala is a managed backend: a hosted PostgreSQL database, REST API, sign-in, background jobs and website hosting for one app per project.',
   'spala_help needs no account. Every other tool works on the signed-in user\'s own Spala account and projects.',
   'Typical order: spala_start, project_create or an existing projectId, app_overview, app_preview_changes, app_apply_changes, app_test_endpoint, app_publish_website.',
+  'Backends are written in Step Script. spala_help returns the format with complete examples; it is needed before writing the first script.',
   'app_apply_changes puts API endpoints live and app_publish_website puts a public page live.',
   'Project results can mention builder operations that are not part of this plugin; those are done in the Spala dashboard.',
 ].join('\n');
@@ -185,6 +187,20 @@ function projectFailure(error: unknown): ToolResult {
   return failure('project_unavailable', 'The project could not be reached. Try again; if it keeps failing, open the project in the Spala dashboard.');
 }
 
+/** A save that stopped before going live names the one call that finishes it. */
+function pendingStep(data: unknown): string | undefined {
+  const { tool, args } = record(record(data)['nextCall']);
+  if (tool !== 'app_continue_changes') return undefined;
+  const { action, operationId, acceptedRepairFingerprint } = record(args);
+  if (action === 'accept_repairs') {
+    return `Not live yet. Show the listed corrections to the user. If they agree, run app_continue_changes with ${JSON.stringify({ operationId, action, acceptedRepairFingerprint })}.`;
+  }
+  if (action === 'publish') {
+    return `Saved as a draft, not live yet. If the user wants it live, run app_continue_changes with ${JSON.stringify({ operationId, action })}.`;
+  }
+  return undefined;
+}
+
 /** Passes a project result on as data. `rename` is off where the text belongs to the user (records, source, responses). */
 function projectResult(result: ProjectToolResult, rename: boolean): ToolResult {
   const raw = (Array.isArray(result.content) ? result.content : [])
@@ -194,11 +210,13 @@ function projectResult(result: ProjectToolResult, rename: boolean): ToolResult {
     .join('\n');
   const text = rename ? raw.replace(PROJECT_TOOL_PATTERN, name => PROJECT_TOOL_ALIASES[name]!) : raw;
   if (result.isError) return failure('request_refused', text || 'The project refused this request.');
+  let data: unknown;
   try {
-    return success(JSON.parse(text));
+    data = JSON.parse(text);
   } catch {
     return success(text);
   }
+  return success(data, rename ? pendingStep(data) : undefined);
 }
 
 function helpData(): Fields {
@@ -213,6 +231,7 @@ function helpData(): Fields {
     ],
     notInThisPlugin: ['Deleting projects or resources', 'Editing stored records directly', 'Entering secrets or connection credentials', 'Billing'],
     source: 'Backends are described in Step Script: blocks such as MODEL, ENDPOINT, FLOW, TASK and TRIGGER separated by a line with ---.',
+    stepScriptGuide: STEP_SCRIPT_GUIDE,
     startingPoints: templateCatalog.map(template => pick(template, ['name', 'description'])),
     dashboard: 'https://dashboard.spala.ai',
     documentation: 'https://docs.spala.ai',
@@ -220,7 +239,7 @@ function helpData(): Fields {
 }
 
 const PROJECT_ID = z.string().trim().min(1).max(256).describe('ID of the Spala project, from spala_start, project_list or project_create.');
-const SCRIPT = z.string().min(1).max(400_000).describe('Step Script document. Blocks MODEL, ENDPOINT, FLOW, TASK, TRIGGER, AGENT and CHANNEL are separated by a line with ---, models first.');
+const SCRIPT = z.string().min(1).max(400_000).describe('Step Script document. Blocks MODEL, ENDPOINT, FLOW, TASK, TRIGGER, AGENT and CHANNEL are separated by a line with ---, models first. The full format is stepScriptGuide in the spala_help result. A data model looks like this:\nMODEL books\nFIELD title text required\nFIELD author text required');
 const OPERATION_ID = z.string().uuid().describe('operationId from an earlier app_apply_changes result.');
 
 type Hints = { readOnlyHint: boolean; destructiveHint: boolean; idempotentHint: boolean; openWorldHint: boolean };
@@ -279,7 +298,7 @@ export function createOpenAiMcpServer(config: AppConfig, api?: SpalaApiClient, c
 
   register(PUBLIC_TOOL, {
     title: 'About Spala',
-    description: 'Explains what Spala can build and host, what this plugin can and cannot do, and lists common starting points. Needs no account.',
+    description: 'Explains what Spala can build and host, what this plugin can and cannot do, the Step Script format with examples, and common starting points. Needs no account.',
     inputSchema: {},
     annotations: PRIVATE_READ,
   }, () => success(helpData()));
