@@ -1886,6 +1886,36 @@ test('spala_app_read only runs read-only project tools; spala_app_build runs cha
   assert.equal(calls.filter(call => call.kind === 'prepare').length, 1, 'one handover is reused for the same user and project');
 });
 
+test('a chat can add photos and files through links, edit the draft and put it live', async () => {
+  const { api, gateway, calls } = gatewayHarness();
+  const reads = ['frontend_read_file', 'storage_list_files'];
+  const changes = ['frontend_request_images', 'frontend_update_files', 'frontend_activate_upload', 'frontend_cleanup_uploads', 'storage_request_files', 'storage_add_file'];
+  const added = [...reads, ...changes].map(name => ({ name, description: name, inputSchema: { type: 'object' } }));
+  gatewayProjectTools.push(...added);
+  try {
+    await withConnectorClient(api, gateway, async client => {
+      const listed = resultJson(await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1' } }));
+      const modes = new Map((listed.tools as Array<{ name: string; readOnly: boolean }>).map(tool => [tool.name, tool.readOnly]));
+      for (const name of reads) {
+        assert.equal(modes.get(name), true, name);
+        assert.notEqual((await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: name } })).isError, true, name);
+      }
+      for (const name of changes) {
+        assert.equal(modes.get(name), false, name);
+        const viaRead = await client.callTool({ name: 'spala_app_read', arguments: { projectId: 'project-1', tool: name } });
+        assert.equal(resultJson(viaRead).error, 'project_tool_not_read_only', name);
+        const changed = await client.callTool({ name: 'spala_app_build', arguments: { projectId: 'project-1', tool: name, arguments: { uploadId: 'draft-1' } } });
+        assert.notEqual(changed.isError, true, name);
+      }
+    });
+  } finally {
+    gatewayProjectTools.splice(-added.length);
+  }
+  const ran = calls.filter(call => call.kind === 'call');
+  assert.deepEqual(ran.map(call => call.detail.name), [...reads, ...changes]);
+  assert.deepEqual(ran.at(-1)!.detail.args, { uploadId: 'draft-1' });
+});
+
 test('project gateway sessions are per user and project, and a revoked token is re-minted once with the old one revoked', async () => {
   const { api, gateway, calls } = gatewayHarness({ failFirstCallWith401: true });
   const other: SpalaPrincipal = { ...principal, subject: 'user-2', user: { ...principal.user, id: 'user-2' } };

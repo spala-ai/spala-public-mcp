@@ -70,6 +70,7 @@ export const CONNECTOR_SERVER_INSTRUCTIONS = [
   'Account-level actions run through spala_app_read and spala_app_build without a projectId. spala_app_read: spala_help, docs_search, template_list, addon_list (no sign-in needed), account_status, project_list. spala_app_build: account_setup, organization_create, project_create, project_staging_database. A next action named by spala_start runs this way.',
   'Inside a project: spala_app_read with only a projectId lists that project\'s tools; spala_app_read runs the read-only ones; spala_app_build runs the ones that change the project (models, endpoints, validation, tests, publishing).',
   'Hosting: a page published as a Claude artifact cannot reach the Spala API. spala_website_publish takes projectId and the page files as files = [{ path, content }], hosts them next to the project API and returns the live link.',
+  'Photos and files: a photo in the chat or on the user\'s device cannot be sent through a tool. Run frontend_request_images through spala_app_build, give the user the returned photoLink and wait until they say the photos are in; then place them with frontend_update_files (same uploadId) and put the draft live with frontend_activate_upload. For documents and other files use storage_request_files. spala_website_publish replaces the whole site, including photos added this way, so change a site with photos through frontend_update_files.',
   'A new project is set up in the background. The first spala_app_read waits for it; the answer project_not_ready means the same call succeeds shortly, and no user setting is involved.',
   'A personal account gets its workspace with its first project, and the project is named from the request, so no setup question is needed; a company-domain account confirms its company name once. No tool here deletes data or writes application records directly.',
   'Access tokens are not returned, logged or placed in URLs.',
@@ -2357,7 +2358,8 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
         hosting: {
           tool: SITE_PUBLISH_TOOL,
           arguments: { projectId, files: [{ path: 'index.html', content: '<!doctype html>...' }] },
-          description: 'Puts a static site (HTML, CSS, JS written by you) live under this project\'s URL and returns the link. Send every file each time; the previous version is replaced.',
+          description: 'Puts a static site (HTML, CSS, JS written by you) live under this project\'s URL and returns the link. Send every file each time; the previous version is replaced, including photos added through a link.',
+          photos: 'To add photos, or to change a site that has photos: frontend_request_images (the user adds photos through photoLink), frontend_update_files, then frontend_activate_upload, all through spala_app_build with the same uploadId.',
         },
         tools: tools.map(tool => ({
           name: tool.name,
@@ -2387,7 +2389,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
         url: await publishedSiteUrl(api!, projectId, ctx.verifiedPrincipal!, site.url),
         files: site.files,
         ...(site.warnings.length ? { warnings: site.warnings } : {}),
-        next: 'The page is live. Give the user this link now. Do not fetch the link to check it: web fetch tools refuse links that come from a tool result. To check the backend, run project_run_endpoint through spala_app_build, naming each input by its input name. Change the page by sending the files to spala_website_publish again.',
+        next: 'The page is live. Give the user this link now. Do not fetch the link to check it: web fetch tools refuse links that come from a tool result. To check the backend, run project_run_endpoint through spala_app_build, naming each input by its input name. Change the page by sending the files to spala_website_publish again. To add photos, run frontend_request_images through spala_app_build and give the user its photoLink; from then on change the site with frontend_update_files and frontend_activate_upload, because spala_website_publish would remove the photos.',
       });
     } catch (error) {
       recordTelemetry('project_gateway', { action: 'site', ok: false });
@@ -2455,6 +2457,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
       'AUTH REQUIRED; CHANGES SPALA. One tool for everything that changes something.',
       `Without projectId, "tool" is an account-level action: ${CONNECTOR_CHANGE_ACTIONS.join(', ')}.`,
       'With projectId, "tool" is a project tool that can change the project: create or update data models and endpoints, apply step scripts or operation plans, install addons, run validation and tests, publish.',
+      'Also adds photos, images and files: frontend_request_images and storage_request_files return a link where the user adds them from their device; frontend_update_files changes single files of the live site and frontend_activate_upload puts that draft live.',
       'Uses the signed-in user\'s own role. Deleting resources and writing application records directly are not available.',
     ].join(' '),
     inputSchema: { projectId: PROJECT_ID_INPUT, tool: PROJECT_TOOL_INPUT, arguments: PROJECT_ARGUMENTS_INPUT },
@@ -2465,7 +2468,7 @@ function registerProjectGatewayTools(server: McpServer, config: AppConfig, api: 
   server.registerTool(SITE_PUBLISH_TOOL, {
     description: [
       'Publishes the website of the user\'s app on Spala and returns its public link: a form, survey, landing page, booking or sign-up page, dashboard or web app that anyone can open without a Claude account, and that stays online after the chat ends.',
-      'AUTH REQUIRED; CHANGES SPALA. files = [{ path, content }] is the static site (HTML, CSS, JS; index.html at the root). Every file is sent each time; the previous version is replaced.',
+      'AUTH REQUIRED; CHANGES SPALA. files = [{ path, content }] is the static site (HTML, CSS, JS; index.html at the root). Every file is sent each time; the previous version is replaced, including photos added later. Photos, and changes to a site that has them, go through spala_app_build: frontend_request_images, frontend_update_files, frontend_activate_upload.',
       'The page is served by Spala next to the project API, so it can call the project\'s published endpoints with relative URLs.',
     ].join(' '),
     inputSchema: { projectId: z.string().min(1).describe('The Spala project that hosts the site.'), files: SITE_FILES_INPUT.shape.files },

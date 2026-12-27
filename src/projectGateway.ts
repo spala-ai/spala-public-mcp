@@ -53,7 +53,7 @@ type Session = {
  *
  * Not offered: deletions, direct record writes, uninstall/remove/revoke/rollback, connection
  * credentials, runtime export and deployment (they return download capabilities or need a local
- * machine), frontend uploads, installer onboarding text and multi-project switching.
+ * machine), raw frontend archive uploads and rollback, installer onboarding text and multi-project switching.
  */
 const READ_TOOL_PATTERNS: RegExp[] = [
   /^spala_(start|help)$/,
@@ -66,7 +66,8 @@ const READ_TOOL_PATTERNS: RegExp[] = [
   /^project_validate$/,
   /^project_memory_(search|stats)$/,
   /^addons_(list|search|get|adaptation_schema|adaptation_preview)$/,
-  /^frontend_get_hosting_status$/,
+  /^frontend_(get_hosting_status|read_file)$/,
+  /^storage_list_files$/,
   /^template_(suggest|preview)$/,
   /^data_list$/,
 ];
@@ -79,6 +80,9 @@ const WRITE_TOOL_PATTERNS: RegExp[] = [
   /^project_(add_allowed_origins|update_config|test_review|apply_repairs|publish|run_endpoint)$/,
   /^project_memory_(add|approve|archive)$/,
   /^template_apply$/,
+  // Site drafts: a chat client cannot send a photo's bytes, so the person adds it through a link and the draft is then activated.
+  /^frontend_(request_images|update_files|activate_upload|cleanup_uploads)$/,
+  /^storage_(request_files|add_file)$/,
 ];
 
 export function gatewayToolMode(name: string): 'read' | 'write' | undefined {
@@ -275,8 +279,8 @@ export class ProjectGateway {
     args: Record<string, unknown>,
     mode: 'read' | 'write',
   ): Promise<ProjectToolResult> {
-    if (/^frontend_(upload_start|upload_zip|validate_upload|preview_upload|activate_upload)$/.test(name)) {
-      throw new ProjectGatewayError('use_site_publish', 'To put a page live, run spala_website_publish with projectId and files = [{ path, content }]. It uploads, checks and activates the site in one step.');
+    if (/^frontend_(upload_start|upload_zip|validate_upload|preview_upload)$/.test(name)) {
+      throw new ProjectGatewayError('use_site_publish', 'To put a page live, run spala_website_publish with projectId and files = [{ path, content }]. It uploads, checks and activates the site in one step. To add photos or change a few files of a site that is already live, run frontend_request_images or frontend_update_files through spala_app_build, then frontend_activate_upload with the returned uploadId.');
     }
     if (isGatewayBlockedTool(name)) {
       throw new ProjectGatewayError('project_tool_not_available', `${name} is not available through this connector. Deleting resources and writing records directly are done in the Spala dashboard or a coding agent.`);
